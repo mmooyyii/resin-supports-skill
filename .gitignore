@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.DS_Store
+# generated files
+examples/*.stl
+examples/_download/
+examples/*.glb
+examples/*.json
+supports.stl

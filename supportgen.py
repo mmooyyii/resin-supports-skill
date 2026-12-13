@@ -1,0 +1,1109 @@
+"""supportgen - supports for resin (MSLA) printing: fewer contact points, a structure that is easy to cut away.
+
+Input : a closed triangle mesh in mm, already in print orientation (the build
+        plate is z = 0; the model either stands on it or is lifted above it).
+Output: contact points, a support structure (as a mesh) and statistics.
+
+Two steps:
+  1. contact points - the model is analysed layer by layer on a voxel grid.
+     * an island (a region with nothing below it) always gets a point;
+     * a single layer may stick out past the layer below by `cantilever`;
+     * on a slope, the part of every layer's overhang that exceeds what a
+       `self_angle` slope would give adds up, and a point is placed when the
+       sum reaches `radius`; a point holds the surface within `radius`;
+     * every layer needs one point per `area_per_point` of its area at or
+       below it, so the part cannot be pulled off its supports.
+  2. structure - every contact gets a thin tip. Tips are joined by branches to
+     tapered vertical trunks that stand on the plate; low tips get their own
+     pillar. A tip that cannot reach the plate is routed around the model, and
+     as a last resort stands on a well hidden spot of the model. Points in
+     gaps too narrow to cut a support out again, or whose only landing spots
+     are in plain sight, are left out and reported (islands are always held).
+
+Experimental: the default parameters have not been validated by printing.
+
+Needs numpy and pyopenvdb (both ship with Blender's bundled Python).
+"""
+import json
+import math
+import struct
+import sys
+import time
+
+import numpy as np
+import openvdb as vdb
+
+BIG = np.float32(1e6)
+SQ2 = 1.41421356
+
+
+class Params:
+    voxel = 0.25            # mm, analysis voxel (also the analysis layer height)
+    plate_tol = 0.3         # mm, model layers this close to z = 0 are held by the build plate
+    self_angle = 55.0       # deg from horizontal; steeper surfaces need no points of their own
+                            #     (PrusaSlicer treats 55 deg and steeper as safe; not measured on this printer)
+    area_per_point = 11.1   # mm2 of layer area one contact point can hold against the peel force
+                            #     (value used by PrusaSlicer for 0.4 mm tips; not measured on this printer)
+    min_spacing = 1.0       # mm, points added for the peel force keep at least this distance
+    radius = 2.8            # mm, a contact point holds the surface within this distance; also the limit for
+                            #     unsupported distance that builds up over several layers on a slope
+    cantilever = 1.2        # mm, how far a single layer may stick out past the layer below without a point
+    tip_d = 0.4             # mm, diameter where the tip touches the model
+    tip_len = 2.5           # mm, tip length
+    tip_base_d = 1.0        # mm, tip diameter at the branch end
+    tip_sink = 0.15         # mm, how far the tip goes into the model
+    branch_d = 1.0          # mm
+    branch_angle = 45.0     # deg from horizontal, minimum steepness of a branch
+    branch_reach = 20.0     # mm, max horizontal distance trunk -> tip
+    trunk_d = 3.0           # mm, trunk diameter at the bottom (minimum)
+    trunk_top_d = 2.0       # mm, trunk diameter at the top: trunks taper, the load is smaller higher up
+    trunk_d_max = 5.0       # mm
+    slender = 30.0          # trunks and tall pillars are at least height / slender thick
+    relax = ((35.0, 35.0), (55.0, 30.0))   # (reach mm, angle deg) for tips the first pass could not reach
+    relax_branch_d = 1.5    # mm, branches of the relaxed passes are longer and flatter, so thicker
+    foot_d = 6.0            # mm, trunk foot diameter
+    foot_h = 4.0            # mm, trunk foot height
+    pad_h = 0.5             # mm, pad under every trunk / pillar
+    pillar_d = 1.2          # mm, single vertical pillar for low or lonely tips
+    low_z = 8.0             # mm, tips lower than this get their own pillar
+    clearance = 0.6         # mm, distance kept between structure and model
+    brace_d = 1.5           # mm, diagonal braces between neighbouring trunks
+    brace_angle = 35.0      # deg from horizontal
+    brace_min_h = 40.0      # mm, only trunks at least this tall are braced
+    brace_span = 45.0       # mm, max distance between braced trunks
+    brace_first = 12.0      # mm, height of the first brace
+    brace_step = 30.0       # mm, vertical spacing of braces
+    raft_w = 3.0            # mm, width of the flat bars that tie the feet together
+    land_reach = 40.0       # mm, a strut that lands on the model is at most this long
+    land_angle = 30.0       # deg from horizontal, minimum steepness of such a strut
+    land_d = 1.0            # mm, strut diameter
+    land_tip_d = 0.5        # mm, diameter where the strut stands on the model
+    land_exposure_max = 0.25  # a strut may only stand where at most this share of the outward directions is open
+    enclosed_max = 0.03     # a tip from which at most this share of all directions is open counts as inside a cavity
+    gap_min = 4.0           # mm, in a gap narrower than this a support could not be cut out again:
+                            #     only islands get a pin there, other points are left out and reported
+    coarse = 0.5            # mm, voxel of the collision grid
+    grid_step = 2.5         # mm, spacing of candidate trunk positions
+
+
+# ----------------------------------------------------------------- mesh io
+def load_stl(path):
+    """Binary STL -> welded vertices (n,3) float64, faces (m,3) int32."""
+    d = np.memmap(path, dtype=np.uint8, mode='r')
+    n = struct.unpack('<I', bytes(d[80:84]))[0]
+    if len(d) != 84 + 50 * n:
+        raise ValueError('not a binary STL: %s' % path)
+    rec = np.dtype([('n', '<f4', 3), ('v', '<f4', (3, 3)), ('a', '<u2')])
+    a = np.frombuffer(d, dtype=rec, count=n, offset=84)
+    p = np.ascontiguousarray(a['v'].reshape(-1, 3))
+    uq, inv = np.unique(p.view(np.dtype((np.void, 12))).ravel(), return_inverse=True)
+    return uq.view(np.float32).reshape(-1, 3).astype(np.float64), inv.reshape(-1, 3).astype(np.int32)
+
+
+def write_stl(path, V, F, name=b'supportgen'):
+    T = np.asarray(V)[np.asarray(F)].astype(np.float32)
+    n = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+    ln = np.linalg.norm(n, axis=1, keepdims=True)
+    n = np.where(ln > 0, n / np.maximum(ln, 1e-30), 0).astype(np.float32)
+    rec = np.zeros(len(T), dtype=np.dtype([('n', '<f4', 3), ('v', '<f4', (3, 3)), ('a', '<u2')]))
+    rec['n'] = n
+    rec['v'] = T
+    with open(path, 'wb') as f:
+        f.write(name.ljust(80, b' '))
+        f.write(struct.pack('<I', len(T)))
+        f.write(rec.tobytes())
+
+
+def write_glb(path, meshes):
+    """meshes: list of (name, V in mm, F). Written in metres with Y up, positions and indices only."""
+    bins, views, accs, mesh_js, nodes = [], [], [], [], []
+    off = 0
+    for name, V, F in meshes:
+        P = (np.c_[V[:, 0], V[:, 2], -V[:, 1]] * 0.001).astype('<f4')
+        I = np.asarray(F, '<u4').ravel()
+        for data, target in ((P.tobytes(), 34962), (I.tobytes(), 34963)):
+            pad = (-len(data)) % 4
+            views.append(dict(buffer=0, byteOffset=off, byteLength=len(data), target=target))
+            bins.append(data + b'\x00' * pad)
+            off += len(data) + pad
+        accs.append(dict(bufferView=len(views) - 2, componentType=5126, count=len(P), type='VEC3',
+                         min=P.min(0).tolist(), max=P.max(0).tolist()))
+        accs.append(dict(bufferView=len(views) - 1, componentType=5125, count=len(I), type='SCALAR'))
+        mesh_js.append(dict(name=name, primitives=[dict(attributes=dict(POSITION=len(accs) - 2), indices=len(accs) - 1)]))
+        nodes.append(dict(name=name, mesh=len(mesh_js) - 1))
+    js = dict(asset=dict(version='2.0'), scene=0, scenes=[dict(nodes=list(range(len(nodes))))], nodes=nodes,
+              meshes=mesh_js, accessors=accs, bufferViews=views, buffers=[dict(byteLength=off)])
+    jb = json.dumps(js, separators=(',', ':')).encode()
+    jb += b' ' * ((-len(jb)) % 4)
+    body = b''.join(bins)
+    with open(path, 'wb') as f:
+        f.write(struct.pack('<4sII', b'glTF', 2, 12 + 8 + len(jb) + 8 + len(body)))
+        f.write(struct.pack('<I4s', len(jb), b'JSON') + jb)
+        f.write(struct.pack('<I4s', len(body), b'BIN\x00') + body)
+
+
+def largest_shell(V, F):
+    """Split a mesh into its biggest connected shell and the rest: (V, F, V_rest, F_rest, shell_ids, counts)."""
+    sh = shell_labels(F, len(V))
+    ids, cnt = np.unique(sh, return_counts=True)
+    main = sh == ids[np.argmax(cnt)]
+
+    def sub(mask):
+        vi, inv = np.unique(F[mask], return_inverse=True)
+        return V[vi], inv.reshape(-1, 3).astype(np.int32)
+
+    Vm, Fm = sub(main)
+    Vr, Fr = sub(~main) if (~main).any() else (np.zeros((0, 3)), np.zeros((0, 3), np.int32))
+    return Vm, Fm, Vr, Fr
+
+
+def shell_labels(F, nv):
+    """Connected-shell id per face (vectorised label propagation)."""
+    F = np.asarray(F, np.int64)
+    lab = np.arange(nv)
+    while True:
+        m = np.minimum(np.minimum(lab[F[:, 0]], lab[F[:, 1]]), lab[F[:, 2]])
+        new = lab.copy()
+        for k in range(3):
+            np.minimum.at(new, F[:, k], m)
+        for _ in range(4):
+            new = new[new]
+        if np.array_equal(new, lab):
+            break
+        lab = new
+    return lab[F[:, 0]]
+
+
+# ------------------------------------------------------------------- voxels
+class Vox:
+    def __init__(self, V, F, h, half=3.0, pad=3, shift=(0.0, 0.0, 0.0)):
+        self.h = h
+        self.shift = np.asarray(shift, float) * h    # sample points sit at (index * h - shift)
+        V = np.asarray(V, np.float64) + self.shift
+        self.g = vdb.FloatGrid.createLevelSetFromPolygons(
+            V, triangles=np.asarray(F, np.uint32),
+            transform=vdb.createLinearTransform(voxelSize=h), halfWidth=half)
+        self.lo = np.floor(V.min(0) / h).astype(int) - pad
+        self.hi = np.ceil(V.max(0) / h).astype(int) + pad
+        self.lo[2] = min(self.lo[2], 0)
+        self.shape = tuple((self.hi - self.lo + 1).tolist())
+
+    def slab(self, z0, z1):
+        nx, ny, _ = self.shape
+        a = np.empty((nx, ny, z1 - z0), np.float32)
+        self.g.copyToArray(a, ijk=(int(self.lo[0]), int(self.lo[1]), int(self.lo[2] + z0)))
+        return a
+
+    def block(self, i, j, k):
+        a = np.empty((3, 3, 3), np.float32)
+        self.g.copyToArray(a, ijk=(int(self.lo[0] + i - 1), int(self.lo[1] + j - 1), int(self.lo[2] + k - 1)))
+        return a
+
+    def world(self, ijk):
+        return (np.asarray(ijk, float) + self.lo) * self.h - self.shift
+
+
+def _relax(u, L, h, iters):
+    """Geodesic min-plus relaxation of u inside mask L (8-neighbour)."""
+    d = np.float32(h * SQ2)
+    h = np.float32(h)
+    for _ in range(iters):
+        m = u.copy()
+        np.minimum(m[1:, :], u[:-1, :] + h, out=m[1:, :])
+        np.minimum(m[:-1, :], u[1:, :] + h, out=m[:-1, :])
+        np.minimum(m[:, 1:], u[:, :-1] + h, out=m[:, 1:])
+        np.minimum(m[:, :-1], u[:, 1:] + h, out=m[:, :-1])
+        np.minimum(m[1:, 1:], u[:-1, :-1] + d, out=m[1:, 1:])
+        np.minimum(m[:-1, :-1], u[1:, 1:] + d, out=m[:-1, :-1])
+        np.minimum(m[1:, :-1], u[:-1, 1:] + d, out=m[1:, :-1])
+        np.minimum(m[:-1, 1:], u[1:, :-1] + d, out=m[:-1, 1:])
+        m[~L] = BIG
+        if not (m < u).any():
+            break
+        u = m
+    return u
+
+
+def _dilate(a):
+    b = a.copy()
+    b[1:] |= a[:-1]
+    b[:-1] |= a[1:]
+    b[:, 1:] |= a[:, :-1]
+    b[:, :-1] |= a[:, 1:]
+    return b
+
+
+# ----------------------------------------------------------- contact points
+def find_contacts(V, F, P=Params, log=print):
+    """Layer analysis. Returns (contacts, info).
+
+    contacts: list of dict(pos, normal, kind) with pos on the model surface.
+    """
+    t0 = time.time()
+    h = P.voxel
+    # flat faces at round heights (a base lifted by exactly 5 mm ...) must not coincide with a sample plane
+    vox = Vox(V, F, h, shift=(0.37, 0.41, 0.5))
+    nx, ny, nz = vox.shape
+    D = h / math.tan(math.radians(P.self_angle))    # allowance per layer
+    Ru = np.float32(P.radius)                       # limit for u: unsupported distance built up over layers
+    Rw = np.float32(P.cantilever + D)               # limit for w: how far one layer sticks out past the layer below
+    credit = np.float32(P.cantilever + D - P.radius)  # w at a contact point: it holds `radius` around it
+    cap = float(P.radius) + D + 4 * h
+    iters = int(math.ceil(cap / h)) + 2
+    pts = []
+    areas = np.zeros(nz)
+    uprev = np.full((nx, ny), BIG, np.float32)
+    prevL = np.zeros((nx, ny), bool)
+    n_islands = 0
+    held_by_plate = False
+    SL = 32
+    sd_below = gh_below = None
+    for z0 in range(0, nz, SL):
+        sd = vox.slab(z0, min(nz, z0 + SL))
+        sol = sd < 0
+        gx, gy = np.gradient(sd, h, axis=(0, 1))
+        gh = np.sqrt(gx * gx + gy * gy)              # horizontal part of the surface normal
+        del gx, gy
+        for k in range(sol.shape[2]):
+            if k:
+                sd_below, gh_below = sd[:, :, k - 1], gh[:, :, k - 1]
+            L = sol[:, :, k]
+            zz = z0 + k
+            if not L.any():
+                prevL = L
+                uprev = np.full((nx, ny), BIG, np.float32)
+                continue
+            areas[zz] = L.sum() * h * h
+            xs = np.flatnonzero(L.any(1))
+            ys = np.flatnonzero(L.any(0))
+            x0, x1 = max(xs[0] - 1, 0), min(xs[-1] + 2, nx)
+            y0, y1 = max(ys[0] - 1, 0), min(ys[-1] + 2, ny)
+            Lc = L[x0:x1, y0:y1]
+            on_plate = (vox.lo[2] + zz) * h - vox.shift[2] <= P.plate_tol   # this layer lies on the build plate
+            seed = Lc.copy() if on_plate else Lc & prevL[x0:x1, y0:y1]
+            u = np.full(Lc.shape, BIG, np.float32)
+            u[seed] = 0 if on_plate else uprev[x0:x1, y0:y1][seed]
+            w = np.full(Lc.shape, BIG, np.float32)
+            w[seed] = 0
+            u = _relax(u, Lc, h, iters)
+            w = _relax(w, Lc, h, iters)
+            new = Lc & ~seed & (u < BIG)
+            # how far a new voxel sticks out past the layer below: the grid distance w is too coarse on slopes
+            # (a diagonal step counts 1.41 voxels), so use the distance field of the layer below where it is smooth
+            ext = w[new]
+            if sd_below is not None:
+                sb = sd_below[x0:x1, y0:y1][new]
+                gb = gh_below[x0:x1, y0:y1][new]
+                ext = np.minimum(ext, np.maximum(sb, 0) / np.maximum(gb, 0.02))
+            u[new] = np.maximum(u[new] - w[new] + ext - np.float32(D), 0)
+            while True:
+                needy = Lc & ((u > Ru) | (w > Rw))
+                if not needy.any():
+                    break
+                isl = Lc & (u >= BIG)
+                if isl.any():
+                    # one island blob: flood from its first voxel, take the voxel nearest its centroid
+                    p0 = np.argwhere(isl)[0]
+                    blob = np.zeros_like(isl)
+                    blob[p0[0], p0[1]] = True
+                    while True:
+                        nb = _dilate(blob) & isl
+                        if (nb == blob).all():
+                            break
+                        blob = nb
+                    q = np.argwhere(blob)
+                    c = q[np.argmin(((q - q.mean(0)) ** 2).sum(1))]
+                    kind = 'island'
+                    n_islands += 1
+                else:
+                    cand = np.where(needy, np.minimum(u, w), BIG)     # the needy voxel nearest to what is already held
+                    c = np.array(np.unravel_index(np.argmin(cand), cand.shape))
+                    kind = 'overhang'
+                u[c[0], c[1]] = 0
+                w[c[0], c[1]] = credit
+                u = _relax(u, Lc, h, iters)
+                w = _relax(w, Lc, h, iters)
+                pts.append((x0 + int(c[0]), y0 + int(c[1]), zz, kind))
+            # peel force: every layer needs enough points at or below it; add the missing ones on the part
+            # of this layer that sticks out past the layer below, as far as possible from existing points
+            if on_plate:
+                held_by_plate = True
+            need = 0 if held_by_plate else int(math.ceil(areas[zz] / P.area_per_point)) - len(pts)
+            fresh = Lc & ~seed
+            while need > 0 and fresh.any():
+                cand = np.where(fresh, w, -BIG)
+                c = np.array(np.unravel_index(np.argmax(cand), cand.shape))
+                if cand[c[0], c[1]] <= credit + np.float32(P.min_spacing):
+                    break                                   # every free spot is already next to a point
+                u[c[0], c[1]] = 0
+                w[c[0], c[1]] = credit
+                u = _relax(u, Lc, h, iters)
+                w = _relax(w, Lc, h, iters)
+                pts.append((x0 + int(c[0]), y0 + int(c[1]), zz, 'force'))
+                need -= 1
+            uprev = np.full((nx, ny), BIG, np.float32)
+            uprev[x0:x1, y0:y1] = u
+            prevL = L
+        sd_below, gh_below = sd[:, :, -1].copy(), gh[:, :, -1].copy()
+    log('  layers done: %d points (%d islands) in %.1fs' % (len(pts), n_islands, time.time() - t0))
+    contacts = []
+    for (i, j, k, kind) in pts:
+        b = vox.block(i, j, k)
+        g = np.array([b[2, 1, 1] - b[0, 1, 1], b[1, 2, 1] - b[1, 0, 1], b[1, 1, 2] - b[1, 1, 0]], float)
+        ln = np.linalg.norm(g)
+        n = g / ln if ln > 1e-9 else np.array([0, 0, -1.0])
+        c = vox.world((i, j, k))
+        pos = c - float(b[1, 1, 1]) * n          # voxel centre is inside (sdf < 0): step out to the surface
+        contacts.append(dict(pos=pos, normal=n, kind=kind))
+    info = dict(max_layer_area=float(areas.max()), n_islands=n_islands, n_force=sum(1 for p in pts if p[3] == 'force'),
+                layer_areas=areas, z0=float(vox.lo[2] * h - vox.shift[2]), h=h)
+    return contacts, info
+
+
+# ---------------------------------------------------------------- structure
+class Collision:
+    def __init__(self, V, F, hc, band_mm=4.0):
+        self.h = hc
+        v = Vox(V, F, hc, half=band_mm / hc, pad=int(24 / hc))
+        self.lo = v.lo
+        self.S = v.slab(0, v.shape[2])
+        self.shape = np.array(self.S.shape)
+
+    def sdf(self, p):
+        idx = np.rint(np.asarray(p) / self.h).astype(int) - self.lo
+        ok = ((idx >= 0) & (idx < self.shape)).all(-1)
+        idx = np.clip(idx, 0, self.shape - 1)
+        val = self.S[idx[..., 0], idx[..., 1], idx[..., 2]]
+        return np.where(ok, val, 4.0)
+
+    def free_height(self, radius):
+        """Height of the lowest model voxel above each column, min-filtered by `radius`."""
+        solid = self.S < 0
+        nz = solid.shape[2]
+        first = np.where(solid.any(2), solid.argmax(2), nz + 10000)
+        hgt = (first + self.lo[2]) * self.h
+        r = int(math.ceil(radius / self.h))
+        out = hgt.copy()
+        for _ in range(r):
+            m = out.copy()
+            np.minimum(m[1:], out[:-1], out=m[1:])
+            np.minimum(m[:-1], out[1:], out=m[:-1])
+            np.minimum(m[:, 1:], out[:, :-1], out=m[:, 1:])
+            np.minimum(m[:, :-1], out[:, 1:], out=m[:, :-1])
+            out = m
+        return out
+
+    def col(self, fh, xy):
+        idx = np.rint(np.asarray(xy) / self.h).astype(int) - self.lo[:2]
+        ok = ((idx >= 0) & (idx < self.shape[:2])).all(-1)
+        idx = np.clip(idx, 0, self.shape[:2] - 1)
+        return np.where(ok, fh[idx[..., 0], idx[..., 1]], 1e9)
+
+
+def _seg_clear(col, a, b, clr, skip_end=1.2, n=40):
+    """Is every segment a[i]->b[i] at least `clr` away from the model (ignoring the last `skip_end` mm)?"""
+    a = np.asarray(a, float)
+    b = np.asarray(b, float)
+    ln = np.linalg.norm(b - a, axis=-1)
+    tmax = np.clip(1 - skip_end / np.maximum(ln, 1e-9), 0, 1)
+    t = np.linspace(0, 1, n)[None, :] * tmax[:, None]
+    p = a[:, None, :] + (b - a)[:, None, :] * t[:, :, None]
+    return (col.sdf(p) >= clr).all(1)
+
+
+def _feasible(col, C, Cfree, pts, ids, reach, tan, clr):
+    """Per candidate trunk: which points (rows of pts, global ids `ids`) a straight branch can reach."""
+    out = []
+    for ci in range(len(C)):
+        d = np.linalg.norm(pts[:, :2] - C[ci], axis=1)
+        za = pts[:, 2] - d * tan
+        m = (d <= reach) & (za >= 2.0) & (za <= Cfree[ci] - 1.0)
+        w = np.flatnonzero(m)
+        if len(w):
+            a = np.c_[np.repeat(C[ci][None], len(w), 0), za[w]]
+            w = w[_seg_clear(col, a, pts[w], clr)]
+        out.append((ids[w], za[w]))
+    return out
+
+
+def _free_drop(col, heads, clr, step=0.5, limit=60.0):
+    """How far each head can go straight down before coming within `clr` of the model or the plate."""
+    n = len(heads)
+    drop = np.zeros(n)
+    alive = np.ones(n, bool)
+    k = 1
+    while alive.any() and k * step <= limit:
+        p = heads - np.array([0, 0, k * step])
+        ok = alive & (col.sdf(p) >= clr) & (p[:, 2] > 1.0)
+        drop[ok] = k * step
+        alive = ok
+        k += 1
+    return drop
+
+
+def _sphere_dirs(n):
+    i = np.arange(n) + 0.5
+    z = 1 - 2 * i / n
+    r = np.sqrt(1 - z * z)
+    ph = i * math.pi * (3 - math.sqrt(5))
+    return np.c_[r * np.cos(ph), r * np.sin(ph), z]
+
+
+def surface_normal(col, p):
+    e = col.h
+    g = np.array([float(col.sdf(p + [e, 0, 0]) - col.sdf(p - [e, 0, 0])),
+                  float(col.sdf(p + [0, e, 0]) - col.sdf(p - [0, e, 0])),
+                  float(col.sdf(p + [0, 0, e]) - col.sdf(p - [0, 0, e]))])
+    ln = np.linalg.norm(g)
+    return g / ln if ln > 1e-9 else np.array([0, 0, 1.0])
+
+
+def exposure(col, p, n, reach=80.0):
+    """Share of the outward directions at surface point p that do not run into the model."""
+    d = _sphere_dirs(300)
+    d = d[d @ n > 0.15]
+    t = np.arange(1.5, reach, 1.0)
+    pts = (p + n * 0.6) + d[:, None, :] * t[None, :, None]
+    return float(1 - (col.sdf(pts) <= 0).any(1).mean())
+
+
+def openness(col, p, reach=80.0):
+    """Share of all directions from point p (in the air) that get away without meeting the model."""
+    d = _sphere_dirs(200)
+    t = np.arange(1.0, reach, 1.0)
+    return float(1 - (col.sdf(p + d[:, None, :] * t[None, :, None]) <= 0).any(1).mean())
+
+
+def _land(col, head, P):
+    """Shortest clear strut from `head` down onto the model (or the plate). Returns (end, dir, exposure, on_plate)."""
+    d = _sphere_dirs(1200)
+    d = d[d[:, 2] <= -math.sin(math.radians(P.land_angle))]
+    t = np.arange(0.25, P.land_reach + 1e-6, 0.25)
+    pts = head + d[:, None, :] * t[None, :, None]
+    sd = col.sdf(pts)
+    hit = sd <= 0.05
+    plate = pts[:, :, 2] <= P.pad_h
+    stop = hit | plate
+    has = stop.any(1)
+    first = np.where(has, stop.argmax(1), 0)
+    best = []
+    r = P.land_d / 2
+    for k in np.flatnonzero(has):
+        f = first[k]
+        L = t[f]
+        if L < 0.75:
+            continue
+        mid = (t >= 1.0) & (t <= L - 1.0)
+        if mid.any() and sd[k][mid].min() < r + 0.05:
+            continue
+        best.append((L, k, f))
+    best.sort()
+    out = None
+    for L, k, f in best[:8]:
+        end = pts[k, f]
+        on_plate = bool(plate[k, f] and not hit[k, f])
+        ex = 0.0 if on_plate else exposure(col, end, surface_normal(col, end))
+        score = L + 40.0 * ex
+        if out is None or score < out[0]:
+            out = (score, end.copy(), d[k].copy(), ex, on_plate)
+    return None if out is None else out[1:]
+
+
+def build_structure(V, F, contacts, P=Params, log=print):
+    t0 = time.time()
+    col = Collision(V, F, P.coarse)
+    pos = np.array([c['pos'] for c in contacts]).reshape(-1, 3)
+    nor = np.array([c['normal'] for c in contacts]).reshape(-1, 3)
+    n = len(pos)
+    if n == 0:
+        zero = dict(n_contacts=0, n_trunks=0, n_pillars=0, n_unrouted=0, n_left_out=0, n_left_out_visible=0,
+                    n_left_out_narrow=0, n_landed=0, n_pins=0, n_enclosed=0, n_bent=0, n_path=0, n_braces=0, n_tip_fallback=0,
+                    volume_mm3={}, volume_total_cm3=0.0, trunk_heights=[], trunk_d=[], tips_per_trunk=[], path_d=[])
+        return dict(prims=[], kinds=[], heads=pos, assign=np.zeros(0, int), trunks=[], stats=zero, landed={})
+    down = np.array([0, 0, -1.0])
+    # --- tips: pick a direction that leaves the surface and has clearance at its end
+    heads = np.zeros((n, 3))
+    tipdir = np.zeros((n, 3))
+    tip_ok = np.zeros(n, bool)
+    for w, L in ((0.8, P.tip_len), (0.3, P.tip_len), (2.0, P.tip_len), (0.8, P.tip_len * 1.8), (0.0, P.tip_len * 1.8)):
+        t = nor + w * down
+        t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9)
+        hd = pos + t * L
+        ok = (col.sdf(hd) >= P.clearance) & (hd[:, 2] > 0.5)
+        take = ok & ~tip_ok
+        heads[take] = hd[take]
+        tipdir[take] = t[take]
+        tip_ok |= take
+    bad = ~tip_ok                                   # no clear direction: straight along the normal
+    heads[bad] = pos[bad] + nor[bad] * P.tip_len
+    tipdir[bad] = nor[bad]
+    # --- free columns below the heads
+    fh_p = col.free_height(P.pillar_d / 2 + P.clearance)
+    fh_t = col.free_height(P.trunk_d_max / 2 + P.clearance)
+    thick = np.minimum(np.maximum(P.pillar_d, heads[:, 2] / P.slender), P.trunk_d_max)     # pillar diameter by height
+    col_free = np.where(thick > P.pillar_d, col.col(fh_t, heads[:, :2]), col.col(fh_p, heads[:, :2])) >= heads[:, 2] - 0.3
+    assign = -np.ones(n, int)                       # trunk index, -2 = own pillar, -3 = unrouted
+    assign[(heads[:, 2] <= P.low_z) & col_free] = -2
+    # inside a closed cavity (only a drain hole leads out) a support has to stay inside: it stands on the cavity floor
+    enclosed = np.array([openness(col, hd) < P.enclosed_max for hd in heads])
+    assign[enclosed] = -3
+    # --- candidate trunks on a grid
+    reach_max = max([P.branch_reach] + [r for r, _ in P.relax])
+    mn = pos[:, :2].min(0) - reach_max
+    mx = pos[:, :2].max(0) + reach_max
+    gx = np.arange(mn[0], mx[0] + 1e-6, P.grid_step)
+    gy = np.arange(mn[1], mx[1] + 1e-6, P.grid_step)
+    C = np.array([(x, y) for x in gx for y in gy])
+    Cfree = col.col(fh_t, C)
+    foot_r = (P.trunk_d_max + P.foot_d - P.trunk_d) / 2
+    Cfoot = col.col(col.free_height(foot_r + P.clearance), C)      # room for the widest foot
+    keep = (Cfree > 6.0) & (Cfoot > P.pad_h + P.foot_h + 1.0)
+    C = C[keep]
+    Cfree = Cfree[keep]
+    At = math.pi * (P.trunk_d / 2) ** 2
+    foot = math.pi * P.foot_h / 3 * ((P.foot_d / 2) ** 2 + (P.foot_d / 2) * (P.trunk_d / 2) + (P.trunk_d / 2) ** 2) - At * P.foot_h
+    chosen = []                                     # candidate index per trunk
+    link = {}                                       # (candidate, tip) -> (attach height, branch diameter, drop)
+    drop_free = _free_drop(col, heads, P.clearance + P.relax_branch_d / 2)
+    passes = [(P.branch_reach, P.branch_angle, 2, P.branch_d, (0.0,))]
+    passes += [(r, a, 1, P.relax_branch_d, (0.0, 6.0, 12.0, 20.0, 30.0, 45.0)) for r, a in P.relax]
+    for reach, angle, min_group, bd, drops in passes:
+        tan = math.tan(math.radians(angle))
+        Ab = math.pi * (bd / 2) ** 2
+        for dv in drops:
+            todo = np.flatnonzero((assign == -1) & (drop_free >= dv))
+            if not len(todo):
+                continue
+            pts = heads[todo] - np.array([0, 0, dv])
+            feas = _feasible(col, C, Cfree, pts, todo, reach, tan, P.clearance + bd / 2)
+            log('  pass reach %.0f angle %.0f drop %.0f: %d tips, %d feasible pairs (%.1fs)'
+                % (reach, angle, dv, len(todo), sum(len(f[0]) for f in feas), time.time() - t0))
+            for ci in chosen:                       # trunks that already exist are free to reuse
+                for j, z in zip(*feas[ci]):
+                    link.setdefault((ci, j), (z, bd, dv))
+            while True:
+                best = None
+                for ci, (idx, zz) in enumerate(feas):
+                    m = assign[idx] == -1
+                    k = int(m.sum())
+                    if k < min_group and not (k and ci in chosen):
+                        continue
+                    q = heads[idx[m]] - np.array([0, 0, dv])
+                    bl = np.linalg.norm(q - np.c_[np.repeat(C[ci][None], k, 0), zz[m]], axis=1) + dv
+                    cost = Ab * bl.sum() + (0 if ci in chosen else At * zz[m].max() + foot)
+                    if best is None or k / cost > best[0]:
+                        best = (k / cost, ci)
+                if best is None:
+                    break
+                ci = best[1]
+                idx, zz = feas[ci]
+                if ci not in chosen:
+                    chosen.append(ci)
+                for j, z in zip(idx, zz):
+                    link.setdefault((ci, j), (z, bd, dv))
+                assign[idx[assign[idx] == -1]] = chosen.index(ci)
+    # --- reassign every routed tip to the chosen trunk with the shortest branch
+    for j in np.flatnonzero(assign >= 0):
+        bestd, bestt = None, assign[j]
+        for ti, ci in enumerate(chosen):
+            if (ci, j) in link:
+                dd = np.linalg.norm(heads[j, :2] - C[ci]) + link[(ci, j)][2]
+                if bestd is None or dd < bestd:
+                    bestd, bestt = dd, ti
+        assign[j] = bestt
+    # --- leftovers: own pillar if the column below is free, else one bend (tip -> waypoint -> trunk)
+    rest = assign == -1
+    assign[rest & col_free] = -2
+    assign[enclosed] = -3
+    bend = {}                                       # tip -> (waypoint, candidate, attach height)
+    rng = np.random.default_rng(0)
+    r_reach, r_angle = P.relax[-1]
+    r_tan = math.tan(math.radians(r_angle))
+    clr_b = P.clearance + P.relax_branch_d / 2
+    for j in np.flatnonzero(rest & ~col_free):
+        dirs = rng.normal(size=(1500, 3))
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+        dirs = dirs[dirs[:, 2] <= -math.sin(math.radians(r_angle))]
+        wp = heads[j] + dirs * rng.uniform(3.0, 30.0, size=(len(dirs), 1))
+        wp = wp[(wp[:, 2] > 3.0) & (col.sdf(wp) >= clr_b)]
+        if len(wp):
+            wp = wp[_seg_clear(col, wp, np.repeat(heads[j][None], len(wp), 0), clr_b)]
+        best = None
+        for order in (chosen, range(len(C))):       # existing trunks first, then any free column
+            for ci in order:
+                if not len(wp):
+                    break
+                d = np.linalg.norm(wp[:, :2] - C[ci], axis=1)
+                za = wp[:, 2] - d * r_tan
+                w = np.flatnonzero((d <= r_reach) & (za >= 2.0) & (za <= Cfree[ci] - 1.0))
+                if not len(w):
+                    continue
+                a = np.c_[np.repeat(C[ci][None], len(w), 0), za[w]]
+                w = w[_seg_clear(col, a, wp[w], clr_b, skip_end=0.0)]
+                if not len(w):
+                    continue
+                foot_pts = np.c_[np.repeat(C[ci][None], len(w), 0), za[w]]
+                length = np.linalg.norm(wp[w] - heads[j], axis=1) + np.linalg.norm(wp[w] - foot_pts, axis=1)
+                k = int(np.argmin(length))
+                if best is None or length[k] < best[0]:
+                    best = (float(length[k]), wp[w[k]].copy(), ci, float(za[w[k]]))
+            if best is not None:
+                break
+        if best is None:
+            assign[j] = -3
+        else:
+            _, wpt, ci, z = best
+            if ci not in chosen:
+                chosen.append(ci)
+            assign[j] = chosen.index(ci)
+            link[(ci, j)] = (z, P.relax_branch_d, 0.0)
+            bend[j] = wpt
+    # --- trunk sizes
+    tinfo = {}
+    for ti, ci in enumerate(chosen):
+        js = np.flatnonzero(assign == ti)
+        if len(js):
+            H = max(link[(ci, j)][0] for j in js)
+            tinfo[ti] = dict(ci=ci, js=js, H=float(H), d=min(max(P.trunk_d, H / P.slender), P.trunk_d_max))
+    # --- still unrouted: search a path on the collision grid that only ever goes down (45 deg or steeper,
+    #     35 deg on diagonals) until it meets a trunk, an earlier path or the plate
+    routes = {}
+    left = np.flatnonzero((assign == -3) & ~enclosed)
+    if len(left):
+        g = _PathGrid(col)
+        for t in tinfo.values():
+            g.mark_column(C[t['ci']], P.pad_h, t['H'])
+        for j in left[np.argsort(heads[left, 2])]:
+            # the tip as it is, then longer tips that reach out of a pocket
+            cands = [(heads[j].copy(), tipdir[j].copy())]
+            for wgt in (0.0, 0.5, 1.5):
+                t = nor[j] + wgt * down
+                t /= max(np.linalg.norm(t), 1e-9)
+                for L in (5.0, 8.0, 12.0, 16.0):
+                    hd = pos[j] + t * L
+                    if hd[2] > 1.0 and col.sdf(hd) >= P.clearance + P.tip_base_d / 2 \
+                            and _seg_clear(col, hd[None], pos[j][None], P.clearance, skip_end=1.5)[0]:
+                        cands.append((hd, t))
+            for hd, t in cands:
+                for d in (max(P.relax_branch_d, hd[2] / P.slender), 2.0, P.relax_branch_d):
+                    path = g.route(hd, P.clearance + d / 2)
+                    if path is not None:
+                        heads[j], tipdir[j] = hd, t
+                        routes[j] = (path, float(d))
+                        g.mark_path(path)
+                        assign[j] = -4
+                        break
+                if assign[j] == -4:
+                    break
+    # --- last resort: a short strut that stands on the model below, but only on a spot that is well hidden
+    landed = {}
+    pins = {}
+    tg = np.arange(0.3, 12.0, 0.1)
+    for j in np.flatnonzero(assign == -3):
+        # how much room is there in front of the contact?
+        ray = col.sdf(pos[j] + tipdir[j][None] * tg[:, None]) <= 0.05
+        gap = float(tg[ray.argmax()]) if ray.any() else 99.0
+        if gap < P.gap_min:
+            if contacts[j]['kind'] == 'island':     # an island must be held: a pin straight across the gap
+                pins[j] = pos[j] + tipdir[j] * gap
+                assign[j] = -5
+            else:
+                assign[j] = -7                      # too narrow to ever cut a support out again
+            continue
+        res = _land(col, heads[j], P)
+        if res is None:
+            continue
+        end, dirv, ex, on_plate = res
+        if ex > P.land_exposure_max and contacts[j]['kind'] != 'island':
+            assign[j] = -6                          # the only landing spots are in plain sight: leave it out
+            landed[j] = (end, dirv, ex, on_plate, False)
+        else:
+            assign[j] = -5
+            landed[j] = (end, dirv, ex, on_plate, True)
+    # --- assemble primitives
+    prims = []          # (p0, p1, r0, r1); for kind 'raft': r0 = half width, r1 = height
+    kinds = []
+    vol = dict(tips=0.0, branches=0.0, trunks=0.0, pillars=0.0, routes=0.0, landed=0.0, braces=0.0, pads=0.0, raft=0.0)
+    feet = []
+
+    def add(p0, p1, r0, r1, key):
+        prims.append((np.array(p0, float), np.array(p1, float), r0, r1))
+        kinds.append(key)
+        L = np.linalg.norm(np.array(p1, float) - np.array(p0, float))
+        vol[key] += (L * 2 * r0 * r1) if key == 'raft' else math.pi * L / 3 * (r0 * r0 + r0 * r1 + r1 * r1)
+
+    for j in range(n):
+        if assign[j] in (-3, -6, -7):
+            continue                                # no structure reaches this point: do not leave a loose tip
+        if j in pins:
+            mid = (pos[j] + pins[j]) / 2
+            add(pos[j] - tipdir[j] * P.tip_sink, mid, P.tip_d / 2, P.land_d / 2, 'landed')
+            add(mid, pins[j] + tipdir[j] * P.tip_sink, P.land_d / 2, P.land_tip_d / 2, 'landed')
+            continue
+        add(pos[j] - tipdir[j] * P.tip_sink, heads[j], P.tip_d / 2, P.tip_base_d / 2, 'tips')
+    trunks = []
+    for ti, t in tinfo.items():
+        ci, js, H, dt = t['ci'], t['js'], t['H'], t['d']
+        df = dt + (P.foot_d - P.trunk_d)
+        fh = min(P.foot_h, max(H - 0.5, 0.5))
+        x, y = C[ci]
+        for j in js:
+            z, b, dv = link[(ci, j)]
+            q = bend[j] if j in bend else heads[j] - np.array([0, 0, dv])
+            if dv > 0 or j in bend:
+                add(q, heads[j], b / 2, b / 2, 'branches')
+            add((x, y, z), q, b / 2, b / 2, 'branches')
+        add((x, y, P.pad_h), (x, y, P.pad_h + fh), df / 2, dt / 2, 'trunks')
+        add((x, y, P.pad_h + fh), (x, y, H + 0.3), dt / 2, min(dt, P.trunk_top_d) / 2, 'trunks')
+        add((x, y, 0), (x, y, P.pad_h), df / 2 + 1.0, df / 2 + 1.0, 'pads')
+        feet.append((x, y))
+        trunks.append(dict(xy=C[ci], height=H, tips=len(js), d=dt))
+    for j in np.flatnonzero(assign == -2):
+        x, y, z = heads[j]
+        add((x, y, P.pad_h), (x, y, z), thick[j] / 2, thick[j] / 2, 'pillars')
+        add((x, y, 0), (x, y, P.pad_h), thick[j] / 2 + 1.2, thick[j] / 2 + 1.2, 'pads')
+        feet.append((x, y))
+    for j, (path, d) in routes.items():
+        for p0, p1 in zip(path[:-1], path[1:]):
+            add(p1, p0, d / 2, d / 2, 'routes')
+        end = path[-1]
+        if end[2] <= P.pad_h + 1.5:                 # the path went all the way to the plate
+            add((end[0], end[1], 0), (end[0], end[1], P.pad_h), d / 2 + 2.0, d / 2 + 2.0, 'pads')
+            feet.append((end[0], end[1]))
+    for j, (end, dirv, ex, on_plate, used) in landed.items():
+        if not used:
+            continue
+        if on_plate:
+            add(heads[j], end, P.land_d / 2, P.land_d / 2, 'landed')
+            add((end[0], end[1], 0), (end[0], end[1], P.pad_h), P.land_d / 2 + 1.5, P.land_d / 2 + 1.5, 'pads')
+            feet.append((end[0], end[1]))
+        else:
+            L = np.linalg.norm(end - heads[j])
+            neck = end - dirv * min(1.5, L / 2)
+            add(heads[j], neck, P.land_d / 2, P.land_d / 2, 'landed')
+            add(neck, end + dirv * P.tip_sink, P.land_d / 2, P.land_tip_d / 2, 'landed')
+    # --- diagonal braces between neighbouring tall trunks (each one grows out of a trunk, so it needs no support)
+    n_braces = 0
+    tk = [t for t in trunks if t['height'] >= P.brace_min_h]
+    tanb = math.tan(math.radians(P.brace_angle))
+    done = set()
+    for ia, ta in enumerate(tk):
+        dist = [(float(np.linalg.norm(ta['xy'] - tb['xy'])), ib) for ib, tb in enumerate(tk) if ib != ia]
+        for dxy, ib in sorted(dist)[:2]:
+            if dxy > P.brace_span or (min(ia, ib), max(ia, ib)) in done:
+                continue
+            done.add((min(ia, ib), max(ia, ib)))
+            tb = tk[ib]
+            z, flip = P.brace_first, False
+            while True:
+                lo_t, hi_t = (tb, ta) if flip else (ta, tb)
+                z1 = z + dxy * tanb
+                if z > lo_t['height'] - 3 or z1 > hi_t['height'] - 3:
+                    break
+                p0 = np.array([lo_t['xy'][0], lo_t['xy'][1], z])
+                p1 = np.array([hi_t['xy'][0], hi_t['xy'][1], z1])
+                if _seg_clear(col, p0[None], p1[None], P.clearance + P.brace_d / 2, skip_end=0.0)[0]:
+                    add(p0, p1, P.brace_d / 2, P.brace_d / 2, 'braces')
+                    n_braces += 1
+                z, flip = z + P.brace_step, not flip
+    # --- flat bars on the plate tie all feet together (minimum spanning tree)
+    if len(feet) > 1:
+        Fp = np.array(feet)
+        intree = np.zeros(len(Fp), bool)
+        intree[0] = True
+        best = np.linalg.norm(Fp - Fp[0], axis=1)
+        src = np.zeros(len(Fp), int)
+        for _ in range(len(Fp) - 1):
+            k = int(np.argmin(np.where(intree, np.inf, best)))
+            add((Fp[src[k]][0], Fp[src[k]][1], 0), (Fp[k][0], Fp[k][1], 0), P.raft_w / 2, P.pad_h, 'raft')
+            intree[k] = True
+            dk = np.linalg.norm(Fp - Fp[k], axis=1)
+            upd = dk < best
+            best[upd] = dk[upd]
+            src[upd] = k
+    stats = dict(n_contacts=n, n_trunks=len(trunks), n_pillars=int((assign == -2).sum()),
+                 n_unrouted=int((assign == -3).sum()), n_left_out=int(((assign == -6) | (assign == -7)).sum()),
+                 n_left_out_visible=int((assign == -6).sum()), n_left_out_narrow=int((assign == -7).sum()),
+                 n_landed=int((assign == -5).sum()), n_pins=len(pins),
+                 n_enclosed=int(enclosed.sum()), n_bent=len(bend), n_path=len(routes), n_braces=n_braces,
+                 n_tip_fallback=int(bad.sum()),
+                 volume_mm3={k: round(float(v), 1) for k, v in vol.items()}, volume_total_cm3=round(float(sum(vol.values())) / 1000, 2),
+                 trunk_heights=[round(t['height'], 1) for t in trunks], trunk_d=[round(float(t['d']), 1) for t in trunks],
+                 tips_per_trunk=[int(t['tips']) for t in trunks],
+                 path_d=[round(d, 1) for _, d in routes.values()])
+    log('  structure: %d trunks, %d own pillars, %d by path, %d on the model, %d left out, %d unrouted, %d braces (%.1fs)'
+        % (stats['n_trunks'], stats['n_pillars'], stats['n_path'], stats['n_landed'], stats['n_left_out'], stats['n_unrouted'], n_braces, time.time() - t0))
+    return dict(prims=prims, kinds=kinds, heads=heads, assign=assign, trunks=trunks, stats=stats,
+                landed={int(j): dict(end=v[0], exposure=v[3], on_plate=v[3 + 1], used=v[4 + 0]) for j, v in landed.items()})
+
+
+class _PathGrid:
+    """1 mm grid over the collision field for downward-only path search."""
+
+    def __init__(self, col):
+        self.col = col
+        o = col.lo % 2
+        self.S = col.S[o[0]::2, o[1]::2, o[2]::2]
+        self.org = (col.lo + o) * col.h              # world position of cell (0,0,0); cells are 1 mm apart
+        self.join = np.zeros(self.S.shape, bool)
+
+    def cell(self, p):
+        return np.clip(np.rint(np.asarray(p) - self.org).astype(int), 0, np.array(self.S.shape) - 1)
+
+    def mark_column(self, xy, z0, z1):
+        c0 = self.cell((xy[0], xy[1], z0))
+        c1 = self.cell((xy[0], xy[1], z1))
+        self.join[c0[0], c0[1], c0[2]:c1[2] + 1] = True
+
+    def mark_path(self, path):
+        for p0, p1 in zip(path[:-1], path[1:]):
+            for t in np.linspace(0, 1, int(np.linalg.norm(p1 - p0)) + 2):
+                c = self.cell(p0 + (p1 - p0) * t)
+                self.join[c[0], c[1], c[2]] = True
+
+    def route(self, head, clr):
+        free = self.S >= clr
+        c = self.cell(head)
+        if not free[c[0], c[1], c[2]]:               # nearest free cell around the head
+            best = None
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0):
+                        q = c + (dx, dy, dz)
+                        if (q >= 0).all() and (q < self.S.shape).all() and free[q[0], q[1], q[2]]:
+                            dd = dx * dx + dy * dy + dz * dz
+                            if best is None or dd < best[0]:
+                                best = (dd, q)
+            if best is None:
+                return None
+            c = best[1]
+        kplate = int(self.cell((0, 0, 1.0))[2])
+        R = np.zeros(self.S.shape[:2], bool)
+        R[c[0], c[1]] = True
+        layers = [R]
+        k = c[2]
+        goal = None
+        while k > kplate:
+            k -= 1
+            N = R.copy()
+            N[1:] |= R[:-1]
+            N[:-1] |= R[1:]
+            N[:, 1:] |= N[:, :-1].copy()
+            N[:, :-1] |= N[:, 1:].copy()
+            N &= free[:, :, k]
+            if not N.any():
+                return None
+            layers.append(N)
+            R = N
+            hit = N & self.join[:, :, k]
+            if hit.any() or k == kplate:
+                q = np.argwhere(hit if hit.any() else N)
+                goal = q[np.argmin(((q - c[:2]) ** 2).sum(1))]
+                break
+        if goal is None:
+            return None
+        cells = [np.array([goal[0], goal[1], k])]
+        cur, last = goal, np.zeros(2, int)
+        for li in range(len(layers) - 2, -1, -1):      # walk back up to the head
+            k += 1
+            L = layers[li]
+            opts = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    q = cur + (dx, dy)
+                    if (q >= 0).all() and (q < L.shape).all() and L[q[0], q[1]]:
+                        straight = 0 if (dx, dy) == tuple(last) else 1
+                        opts.append((((q - c[:2]) ** 2).sum(), straight, dx, dy))
+            _, _, dx, dy = min(opts)
+            last = np.array([dx, dy])
+            cur = cur + last
+            cells.append(np.array([cur[0], cur[1], k]))
+        pts = [np.asarray(head, float)] + [self.org + q for q in cells[::-1]]
+        out = [pts[0]]
+        for i in range(1, len(pts) - 1):               # drop collinear points
+            a, b = pts[i] - out[-1], pts[i + 1] - pts[i]
+            if np.linalg.norm(np.cross(a, b)) > 1e-6:
+                out.append(pts[i])
+        out.append(pts[-1])
+        return out
+
+
+BOX_F = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+                  [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
+
+
+def prims_to_mesh(prims, kinds=None, seg=10):
+    """Closed frusta (boxes for 'raft') for every primitive, concatenated; shells overlap and slicers union them."""
+    ang = np.linspace(0, 2 * math.pi, seg, endpoint=False)
+    Vs, Fs, off = [], [], 0
+    for pi, (p0, p1, r0, r1) in enumerate(prims):
+        ax = p1 - p0
+        L = np.linalg.norm(ax)
+        if L < 1e-6:
+            continue
+        ax = ax / L
+        if kinds is not None and kinds[pi] == 'raft':
+            side = np.array([-ax[1], ax[0], 0.0]) * r0
+            up = np.array([0, 0, r1])
+            base = np.array([p0 - side, p1 - side, p1 + side, p0 + side])
+            Vs.append(np.concatenate([base, base + up]))
+            Fs.append(BOX_F + off)
+            off += 8
+            continue
+        ref = np.array([1.0, 0, 0]) if abs(ax[0]) < 0.9 else np.array([0, 1.0, 0])
+        e1 = np.cross(ax, ref)
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(ax, e1)
+        ring = np.cos(ang)[:, None] * e1 + np.sin(ang)[:, None] * e2
+        v = np.concatenate([p0 + ring * r0, p1 + ring * r1, [p0], [p1]])
+        i = np.arange(seg)
+        j = (i + 1) % seg
+        f = np.concatenate([np.c_[i, j, seg + i], np.c_[j, seg + j, seg + i],
+                            np.c_[np.full(seg, 2 * seg), j, i], np.c_[np.full(seg, 2 * seg + 1), seg + i, seg + j]])
+        Vs.append(v)
+        Fs.append(f + off)
+        off += len(v)
+    return np.concatenate(Vs), np.concatenate(Fs).astype(np.int32)
+
+
+def force_deficit(contacts, info, P=Params):
+    """How many contact points are missing to hold the largest layers against the peel force.
+
+    Every layer of area A needs at least A / area_per_point contact points at or below it.
+    A model that stands on the plate is held by the plate.
+    """
+    A = info['layer_areas']
+    zs = info['z0'] + np.arange(len(A)) * info['h']
+    solid = np.flatnonzero(A > 0)
+    if not len(solid) or zs[solid[0]] <= P.plate_tol:
+        return 0
+    cz = np.sort(np.array([c['pos'][2] for c in contacts]))
+    have = np.searchsorted(cz, zs + info['h'], side='right')
+    return int(max(0, np.max(np.ceil(A / P.area_per_point) - have)))
+
+
+def generate(V, F, P=Params, log=print):
+    log('contact points ...')
+    contacts, info = find_contacts(V, F, P, log)
+    info['force_deficit'] = force_deficit(contacts, info, P)
+    log('structure ...')
+    st = build_structure(V, F, contacts, P, log)
+    return contacts, info, st
+
+
+def outward(V, F):
+    """Faces wound so that the normals point out of the solid (flips all of them if the volume is negative)."""
+    T = np.asarray(V)[np.asarray(F)]
+    return F if np.einsum('ij,ij->i', T[:, 0], np.cross(T[:, 1], T[:, 2])).sum() >= 0 else np.ascontiguousarray(F[:, ::-1])
+
+
+def mesh_volume(V, F):
+    T = np.asarray(V)[np.asarray(F)]
+    return float(abs(np.einsum('ij,ij->i', T[:, 0], np.cross(T[:, 1], T[:, 2])).sum()) / 6000)      # cm3
+
+
+def contact_rows(V, pos, nor, up=(0, 0, 1), extra=None):
+    """One record per contact for the viewer: position, slope of the surface, where it sits on the standing model."""
+    up = np.asarray(up, float) / np.linalg.norm(up)
+    base = (np.asarray(V) @ up).min()
+    out = []
+    for i, (p, n) in enumerate(zip(pos, nor)):
+        h = float(p @ up - base)
+        nd = float(n @ up)
+        r = dict(p=[round(float(x), 2) for x in p],
+                 slope=round(float(np.degrees(np.arccos(np.clip(-n[2], -1, 1)))), 1),
+                 where='rim' if h < 0.5 else ('down' if nd < -0.3 else ('side' if nd <= 0.3 else 'up')))
+        if extra:
+            r.update(extra(i))
+        out.append(r)
+    return out
+
+
+def write_view(prefix, V, F, contacts, info, st, up=(0, 0, 1), other=None, P=Params):
+    """Write <prefix>.glb and <prefix>.json for viewer.html.
+
+    other: optional supports from another program to show side by side:
+           dict(name, V, F, pos (n,3), nor (n,3), volume_cm3).
+    """
+    SV, SF = prims_to_mesh(st['prims'], st['kinds'])
+    meshes = [('model', V, F), ('ours', SV, SF)]
+    if other is not None:
+        meshes.append(('other', other['V'], other['F']))
+    write_glb(prefix + '.glb', meshes)
+    pos = np.array([c['pos'] for c in contacts]).reshape(-1, 3)
+    nor = np.array([c['normal'] for c in contacts]).reshape(-1, 3)
+    assign = st['assign']
+    state = {-3: 'unrouted', -5: 'landed', -6: 'left_out', -7: 'left_out'}
+    data = dict(model_cm3=round(mesh_volume(V, F), 1), max_layer_area=round(info['max_layer_area']),
+                bbox=[np.round(V.min(0), 1).tolist(), np.round(V.max(0), 1).tolist()],
+                ours=dict(contacts=contact_rows(V, pos, nor, up, lambda i: dict(
+                    kind=contacts[i]['kind'], state=state.get(int(assign[i]), 'ok'))),
+                    stats=st['stats'], params={k: v for k, v in vars(P).items() if not k.startswith('_')}))
+    if other is not None:
+        data['other'] = dict(name=other['name'], volume_cm3=round(other['volume_cm3'], 1),
+                             contacts=contact_rows(V, other['pos'], other['nor'], up))
+    with open(prefix + '.json', 'w') as f:
+        json.dump(data, f, ensure_ascii=False, default=float)
+
+
+def report(info, st):
+    s = st['stats']
+    v = s['volume_mm3']
+    lines = ['contact points      %d  (islands %d, added for the peel force %d)' % (s['n_contacts'], info['n_islands'], info['n_force']),
+             'structure           %d trunks, %d single pillars, %d braces' % (s['n_trunks'], s['n_pillars'], s['n_braces']),
+             'standing on model   %d' % s['n_landed'],
+             'left out            %d  (gap too narrow %d, only visible landing spots %d)' % (
+                 s['n_left_out'], s['n_left_out_narrow'], s['n_left_out_visible']),
+             'without a route     %d' % s['n_unrouted'],
+             'support volume      %.1f cm3  (%s)' % (s['volume_total_cm3'], ', '.join('%s %.1f' % (k, x / 1000) for k, x in v.items() if x)),
+             'largest layer       %.0f mm2,  points missing for the peel force: %d' % (info['max_layer_area'], info['force_deficit'])]
+    return '\n'.join(lines)
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description='Generate resin print supports for an oriented STL (mm, build plate at z = 0).')
+    ap.add_argument('model', help='binary STL, already in print orientation')
+    ap.add_argument('-o', '--out', default='supports.stl', help='supports only (default: supports.stl)')
+    ap.add_argument('--merged', help='also write model + supports into one STL')
+    ap.add_argument('--lift', type=float, help='move the model so its lowest point is this many mm above the plate '
+                                                 '(0 = stand it on the plate; default: leave it where it is)')
+    ap.add_argument('--view', metavar='PREFIX', help='write PREFIX.glb and PREFIX.json for viewer.html')
+    ap.add_argument('--up', default='0,0,1', help='the "up" direction of the standing model in print coordinates, '
+                                                  'only used to label contacts in the viewer')
+    ap.add_argument('--report', help='write the statistics as JSON')
+    ap.add_argument('--set', action='append', default=[], metavar='NAME=VALUE', help='override a parameter, e.g. --set self_angle=50')
+    ap.add_argument('-q', '--quiet', action='store_true')
+    a = ap.parse_args(argv)
+    P = Params
+    over = {}
+    for kv in a.set:
+        k, v = kv.split('=', 1)
+        if not hasattr(Params, k):
+            ap.error('unknown parameter: %s' % k)
+        over[k] = type(getattr(Params, k))(v) if not isinstance(getattr(Params, k), tuple) else eval(v)
+    if over:
+        P = type('Params', (Params,), over)
+    log = (lambda *x: None) if a.quiet else print
+    V, F = load_stl(a.model)
+    F = outward(V, F)
+    if a.lift is not None:
+        V = V - [0, 0, V[:, 2].min() - a.lift]
+    contacts, info, st = generate(V, F, P, log)
+    SV, SF = prims_to_mesh(st['prims'], st['kinds']) if st['prims'] else (np.zeros((0, 3)), np.zeros((0, 3), np.int32))
+    write_stl(a.out, SV, SF)
+    if a.merged:
+        write_stl(a.merged, np.concatenate([V, SV]), np.concatenate([F, SF + len(V)]))
+    if a.view:
+        write_view(a.view, V, F, contacts, info, st, [float(x) for x in a.up.split(',')], P=P)
+    if a.report:
+        with open(a.report, 'w') as f:
+            json.dump(dict(stats=st['stats'], n_islands=info['n_islands'], n_force=info['n_force'],
+                           max_layer_area=info['max_layer_area'], force_deficit=info['force_deficit']), f, default=float, indent=1)
+    print(report(info, st))
+    print('written', a.out + (', ' + a.merged if a.merged else '') + (', %s.glb/.json' % a.view if a.view else ''))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

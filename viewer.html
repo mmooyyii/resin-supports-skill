@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>supportgen viewer</title>
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+} }
+</script>
+<style>
+  :root { --bg:#232427; --panel:#2c2d31; --line:#3d3f45; --text:#dcdde0; --dim:#9a9ca3; --warn:#f2c94c; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:14px/1.55 -apple-system, "Segoe UI", "PingFang SC", sans-serif; }
+  #wrap { display:flex; height:100%; }
+  #view { flex:1; position:relative; min-width:0; }
+  canvas { display:block; }
+  #side { width:420px; background:var(--panel); border-left:1px solid var(--line); overflow-y:auto; padding:16px 18px 40px; }
+  h1 { font-size:17px; margin:0 0 4px; }
+  h2 { font-size:14px; margin:22px 0 8px; padding-top:12px; border-top:1px solid var(--line); }
+  p { margin:6px 0; }
+  .dim { color:var(--dim); }
+  table { border-collapse:collapse; width:100%; margin:6px 0; }
+  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--dim); font-weight:normal; }
+  td.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .bar { position:absolute; left:12px; top:12px; display:flex; gap:6px; flex-wrap:wrap; max-width:calc(100% - 24px); }
+  .bar button, .bar label { background:#33353a; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 10px; font:inherit; cursor:pointer; user-select:none; }
+  .bar button.on { background:#4a4d55; border-color:#8a8d96; }
+  .bar .sep { width:8px; }
+  .sw { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:5px; vertical-align:middle; }
+  .warn { border-left:3px solid var(--warn); padding:6px 10px; background:#33321f; margin:8px 0; }
+  #load { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); color:var(--dim); text-align:center; }
+  #tag { position:absolute; left:12px; bottom:12px; color:var(--dim); }
+  code { background:#1d1e20; padding:1px 4px; border-radius:3px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="view">
+    <div class="bar">
+      <span id="modes"></span>
+      <label><input type="checkbox" id="cModel" checked> model</label>
+      <label><input type="checkbox" id="cSup" checked> supports</label>
+      <label><input type="checkbox" id="cPts" checked> contacts</label>
+      <span class="sep"></span>
+      <button data-view="front">front</button>
+      <button data-view="back">back</button>
+      <button data-view="below">from below</button>
+      <button data-view="top">top</button>
+    </div>
+    <div id="load">loading …</div>
+    <div id="tag"></div>
+  </div>
+  <div id="side">
+    <h1 id="title">supportgen</h1>
+    <p class="dim">Drag to rotate, right-drag to pan, wheel to zoom. Contacts are coloured by how flat the surface is where they touch.</p>
+    <div class="warn" id="warn" hidden></div>
+    <h2>Summary</h2>
+    <table id="tCmp"></table>
+    <h2>Contacts by slope of the surface</h2>
+    <p class="dim">Angle between the surface and the horizontal: the smaller, the flatter.</p>
+    <table id="tSlope"></table>
+    <h2>Where the contacts sit on the standing model</h2>
+    <table id="tWhere"></table>
+    <h2>Structure</h2>
+    <table id="tStruct"></table>
+    <h2>Parameters</h2>
+    <table id="tParam"></table>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+// usage: viewer.html?data=<prefix>   loads <prefix>.glb and <prefix>.json written by `supportgen.py --view <prefix>`
+const q = new URLSearchParams(location.search);
+const BASE = q.get('data') || 'examples/figure';
+const SLOPE = [ [15,'under 15°',0xe5484d], [30,'15°–30°',0xf28c28], [45,'30°–45°',0xf2d94c], [181,'45° and steeper',0x8fd694] ];
+const C_LAND = 0x35d0e0, C_OUT = 0xd94fe0;
+// extra switches for screenshots: ui=0 hides the panels, model=0 / supports=0 / contacts=0 hide a layer, zoom=1.5 moves closer
+if (q.get('ui') === '0') { document.getElementById('side').style.display = 'none'; document.querySelector('.bar').style.display = 'none'; document.getElementById('tag').style.display = 'none'; }
+const view = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ antialias:true, preserveDrawingBuffer:true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+view.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x232427);
+const camera = new THREE.PerspectiveCamera(32, 1, 0.002, 10);
+const controls = new OrbitControls(camera, renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x50525a, 1.5));
+const sun = new THREE.DirectionalLight(0xffffff, 1.9); sun.position.set(0.4, 1, 0.7); scene.add(sun);
+const back = new THREE.DirectionalLight(0xffffff, 0.7); back.position.set(-0.5, -0.6, -0.4); scene.add(back);
+
+const gOurs = new THREE.Group(), gOther = new THREE.Group();
+scene.add(gOurs, gOther);
+const parts = {};
+let mode = q.get('mode') || 'ours', center = new THREE.Vector3(), size = 0.1, shift = 0, hasOther = false, otherName = 'other';
+let curView = q.get('view') || 'front';
+
+const mat = color => new THREE.MeshStandardMaterial({ color, roughness:0.7, metalness:0, flatShading:true });
+const toScene = p => new THREE.Vector3(p[0]*0.001, p[2]*0.001, -p[1]*0.001);
+const hex = c => '#' + c.toString(16).padStart(6, '0');
+
+function slopeKey(c, r) {
+  if (c.state === 'left_out' || c.state === 'unrouted') return { key:'out', color:C_OUT, r:r*2.4 };
+  if (c.state === 'landed') return { key:'land', color:C_LAND, r:r*1.7 };
+  for (const [lim, , col] of SLOPE) if (c.slope < lim) return { key:'s'+lim, color:col, r };
+}
+function points(list, r) {
+  const g = new THREE.Group(), geo = new THREE.SphereGeometry(1, 10, 8), groups = new Map();
+  for (const c of list) { const k = slopeKey(c, r); if (!groups.has(k.key)) groups.set(k.key, { k, items:[] }); groups.get(k.key).items.push(c); }
+  for (const { k, items } of groups.values()) {
+    const m = new THREE.InstancedMesh(geo, new THREE.MeshBasicMaterial({ color:k.color }), items.length), o = new THREE.Object3D();
+    items.forEach((c, i) => { o.position.copy(toScene(c.p)); o.scale.setScalar(k.r); o.updateMatrix(); m.setMatrixAt(i, o.matrix); });
+    g.add(m);
+  }
+  return g;
+}
+function setMode(m) {
+  mode = hasOther ? m : 'ours';
+  document.querySelectorAll('[data-mode]').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
+  gOurs.visible = mode !== 'other'; gOther.visible = hasOther && mode !== 'ours';
+  gOurs.position.x = mode === 'both' ? -shift/2 : 0; gOther.position.x = mode === 'both' ? shift/2 : 0;
+  document.getElementById('tag').textContent = mode === 'both' ? `left: supportgen   right: ${otherName}` : (mode === 'ours' ? 'supportgen' : otherName);
+  setView(curView);
+}
+function setView(v) {
+  curView = v;
+  const dirs = { front:[0.25,0.25,1], back:[-0.3,0.3,-1], below:[0.35,-0.75,1], top:[0.01,1,0.25], side:[1,0.2,0.15], under:[0.5,-0.55,-1] };
+  const d = new THREE.Vector3(...(dirs[v] || dirs.front)).normalize();
+  const w = mode === 'both' ? size + shift : size;
+  const dist = w / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) * 1.15 / Math.min(1, camera.aspect / 1.2) / (parseFloat(q.get('zoom')) || 1);
+  controls.target.copy(center); camera.position.copy(center).addScaledVector(d, dist); controls.update();
+}
+function vis() {
+  for (const k of Object.keys(parts)) { parts[k].model.visible = cModel.checked; parts[k].sup.visible = cSup.checked; parts[k].pts.visible = cPts.checked; }
+}
+function resize() { const w = view.clientWidth, h = view.clientHeight; renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix(); }
+addEventListener('resize', resize); resize();
+document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => setView(b.dataset.view));
+const cModel = document.getElementById('cModel'), cSup = document.getElementById('cSup'), cPts = document.getElementById('cPts');
+cModel.checked = q.get('model') !== '0'; cSup.checked = q.get('supports') !== '0'; cPts.checked = q.get('contacts') !== '0';
+[cModel, cSup, cPts].forEach(c => c.onchange = vis);
+
+const row = (cells, head) => '<tr>' + cells.map((c, i) => head ? `<th>${c}</th>` : `<td class="${i ? 'n' : ''}">${c}</td>`).join('') + '</tr>';
+const pct = (a, b) => a ? Math.round((b - a) / a * 100) + '%' : '';
+
+function fill(data) {
+  const o = data.ours, st = o.stats, P = o.params, oc = o.contacts, x = data.other, xc = x ? x.contacts : null;
+  const two = (label, a, b, d) => x ? row([label, a, b, d || '']) : row([label, b]);
+  const areaO = st.n_contacts * Math.PI * (P.tip_d / 2) ** 2;
+  const out = st.n_left_out + st.n_unrouted;
+  if (out) {
+    const w = document.getElementById('warn'); w.hidden = false;
+    w.innerHTML = `<b>${out}</b> contact point(s) got no support (large magenta dots): ${st.n_left_out_narrow} in a gap too narrow to cut a support out again, ` +
+      `${st.n_left_out_visible} where a strut could only stand on a visible surface, ${st.n_unrouted} without any route. Check these spots before printing.`;
+  }
+  let h = x ? row(['', x.name, 'supportgen', 'change'], true) : '';
+  h += two('support volume', x ? x.volume_cm3.toFixed(1) + ' cm³' : '', st.volume_total_cm3.toFixed(1) + ' cm³', x ? pct(x.volume_cm3, st.volume_total_cm3) : '');
+  h += two('contact points', xc ? xc.length : '', oc.length, xc ? pct(xc.length, oc.length) : '');
+  h += two('contact diameter', '', P.tip_d + ' mm');
+  h += two('total contact area', '', areaO.toFixed(0) + ' mm²');
+  h += two('model volume', data.model_cm3 + ' cm³', data.model_cm3 + ' cm³');
+  h += two('largest layer', data.max_layer_area + ' mm²', data.max_layer_area + ' mm²');
+  document.getElementById('tCmp').innerHTML = h;
+  let lo = 0; h = x ? row(['slope', x.name, 'supportgen'], true) : '';
+  for (const [lim, name, col] of SLOPE) {
+    const f = l => l.filter(c => c.slope >= lo && c.slope < lim).length;
+    h += two(`<span class="sw" style="background:${hex(col)}"></span>${name}`, xc ? f(xc) : '', f(oc)); lo = lim;
+  }
+  h += two(`<span class="sw" style="background:${hex(C_LAND)}"></span>support stands on the model`, '—', st.n_landed);
+  h += two(`<span class="sw" style="background:${hex(C_OUT)}"></span>no support`, '—', out);
+  document.getElementById('tSlope').innerHTML = h;
+  const W = [['rim','bottom rim'],['down','facing down'],['side','sideways'],['up','facing up']];
+  document.getElementById('tWhere').innerHTML = (x ? row(['', x.name, 'supportgen'], true) : '')
+    + W.map(([k, n]) => two(n, xc ? xc.filter(c => c.where === k).length : '', oc.filter(c => c.where === k).length)).join('');
+  const v = st.volume_mm3 || {}, hs = st.trunk_heights, cm = k => ((v[k] || 0) / 1000).toFixed(1) + ' cm³';
+  document.getElementById('tStruct').innerHTML =
+      row(['trunks', st.n_trunks]) + (hs.length ? row(['trunk height', Math.min(...hs).toFixed(0) + '–' + Math.max(...hs).toFixed(0) + ' mm']) : '')
+    + row(['single pillars', st.n_pillars]) + row(['braces between trunks', st.n_braces])
+    + row(['routed around the model', st.n_bent + st.n_path]) + row(['struts standing on the model', st.n_landed])
+    + row(['volume: trunks', cm('trunks')]) + row(['volume: branches', ((v.branches + v.routes + v.landed || 0) / 1000).toFixed(1) + ' cm³'])
+    + row(['volume: braces', cm('braces')]) + row(['volume: pads and base bars', (((v.pads || 0) + (v.raft || 0)) / 1000).toFixed(1) + ' cm³'])
+    + row(['volume: tips and pillars', (((v.tips || 0) + (v.pillars || 0)) / 1000).toFixed(1) + ' cm³']);
+  document.getElementById('tParam').innerHTML = Object.entries(P).map(([k, val]) => row([`<code>${k}</code>`, JSON.stringify(val)])).join('');
+}
+
+Promise.all([fetch(BASE + '.json').then(r => { if (!r.ok) throw new Error(BASE + '.json not found'); return r.json(); }),
+             new GLTFLoader().loadAsync(BASE + '.glb')]).then(([data, gltf]) => {
+  const get = n => gltf.scene.getObjectByName(n);
+  const model = get('model'), ours = get('ours'), other = get('other');
+  const box = new THREE.Box3().setFromObject(model);
+  size = box.getSize(new THREE.Vector3()).length(); box.getCenter(center); center.y = box.max.y / 2;
+  const r = Math.max(0.00035, size * 0.004);
+  model.material = mat(0xb8b9bd); ours.material = mat(0x39b46a);
+  parts.ours = { model, sup:ours, pts:points(data.ours.contacts, r) };
+  gOurs.add(model, ours, parts.ours.pts);
+  hasOther = !!(other && data.other);
+  if (hasOther) {
+    otherName = data.other.name; other.material = mat(0x4f7fe0);
+    const model2 = model.clone();
+    parts.other = { model:model2, sup:other, pts:points(data.other.contacts, r) };
+    gOther.add(model2, other, parts.other.pts);
+    shift = box.getSize(new THREE.Vector3()).x * 1.25 + 0.02;
+    document.getElementById('modes').innerHTML = `<button data-mode="ours">supportgen</button> <button data-mode="other">${otherName}</button> <button data-mode="both">side by side</button> <span class="sep"></span>`;
+    document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+    if (!q.get('mode')) mode = 'both';
+  }
+  const g = new THREE.GridHelper(0.6, 60, 0x4a4c53, 0x34363b); g.position.set(center.x, 0, center.z); scene.add(g);
+  document.getElementById('title').textContent = q.get('title') || BASE.split('/').pop();
+  fill(data); vis(); setMode(mode);
+  document.getElementById('load').remove();
+  document.title = 'loaded - supportgen viewer';
+}).catch(e => { document.getElementById('load').innerHTML = 'could not load <code>' + BASE + '.glb / .json</code><br>' + e +
+  '<br><br>open this page through a local web server, e.g. <code>python -m http.server</code>'; });
+
+renderer.setAnimationLoop(() => renderer.render(scene, camera));
+</script>
+</body>
+</html>

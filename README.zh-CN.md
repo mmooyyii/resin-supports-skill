@@ -1,0 +1,189 @@
+# resin-supports-skill
+
+给树脂（光固化）3D 打印生成支撑。目标是比切片软件的自动支撑**接触点更少**、**更好拆**。
+
+[English](README.md)
+
+既可以当普通的命令行工具用，也可以当 [Claude Code](https://claude.com/claude-code) 的 skill 用（见下面「作为 skill 使用」）。
+
+![左：本工具，右：ELEGOO SatelLite](docs/compare-front.png)
+
+同一个模型、同一个摆放角度。**左边（绿色）是本工具，右边（蓝色）是 ELEGOO SatelLite 1.0 默认参数的自动支撑。**
+
+| | SatelLite | 本工具 |
+|---|---|---|
+| 接触点 | 253 | 147 |
+| 支撑体积 | 11.0 cm³ | 5.5 cm³ |
+| 落在侧面的接触点 | 21 | 0 |
+
+<details><summary>背面，以及本工具结果的其它角度</summary>
+
+![背面](docs/compare-back.png)
+
+| 模型 | 加了支撑 | 背面 | 从下面看 |
+|---|---|---|---|
+| ![](docs/figure-model.png) | ![](docs/figure-front.png) | ![](docs/figure-back.png) | ![](docs/figure-below.png) |
+
+</details>
+
+示例模型是用程序拼出来的一个细长人形（`examples/make_figure.py`），高 14 cm，22 cm³，后仰 25°，集中了几种难撑的结构：
+宽帽檐、平伸的手臂、下面敞开的披风、细腿、细长的杖。接触点的颜色表示所在的面有多平（红色最平）。
+
+> **现状：实验性质。**默认参数**没有**经过打印验证。支撑越少，打印失败的风险越高。
+> 用它生成的支撑，打印前请先在查看网页里看一遍，并在切片软件里做一次孤岛检测。
+
+## 它做什么
+
+输入：一个封闭的 STL，单位毫米，已经摆好打印角度，平台在 `z = 0`。
+输出：支撑的 STL、统计数字，以及可选的 3D 查看数据。
+
+1. **选接触点**：在 0.25 mm 的体素网格上逐层分析模型。
+   - **孤岛**（悬空开始的区域）一定加点。
+   - 单独一层最多比下一层多伸出 `cantilever`（1.2 mm）。
+   - 斜面上，只累计每层伸出量里超过 `self_angle`（55°）斜面该有的那部分，累计到 `radius`（2.8 mm）
+     就加一个点。平面上大约每 2.8 mm 一个点，越陡越稀，陡于 55° 的面不因悬垂加点。
+   - 每一层都要有足够的接触点拉住它：按层面积每 `area_per_point`（11.1 mm²）一个点，不够就在那个高度补。
+2. **建结构**：每个接触点一个细尖头（接触处直径 0.4 mm）。
+   - 尖头通过细枝（不平于 45°）接到立在平台上的**主干**，主干上细下粗；低处的点直接立一根细柱。
+     高的主干之间有斜撑，所有底脚用平的连杆连在一起。
+   - 接不到平台的点会绕开模型去接。
+   - 实在接不到，才立一根短支撑**落在模型上**，而且只落在藏得深的位置。
+   - 缝隙太窄（支撑放进去也剪不出来）、或者只能落在看得见的面上的点，**不加并报告**；孤岛例外，一定撑。
+   - 挖空模型的封闭内腔里，支撑留在腔内，落在腔底。
+
+## 另一个对比
+
+一个 18 cm 的一体手办（64 cm³），同一个摆放角度，同样对比 SatelLite 默认参数的自动支撑：
+
+| | SatelLite | 本工具 |
+|---|---|---|
+| 接触点 | 541 | 214 |
+| 支撑体积 | 40.8 cm³ | 9.3 cm³ |
+| 落在侧面或朝上的面的接触点 | 27 | 0 |
+
+这些都只是几何上的对比。更少的接触点能不能撑住打印，没有验证过。
+
+## 运行环境
+
+需要带 `numpy` 和 `pyopenvdb` 的 Python 3。Blender 自带这两个库，所以最简单的办法是用 Blender 自带的 Python
+（在 macOS 的 Blender 5.2 上测试过）：
+
+```sh
+# macOS
+PY="/Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13"
+# Windows: <Blender>\5.2\python\bin\python.exe      Linux: <blender>/5.2/python/bin/python3.13
+```
+
+不需要启动 Blender，也不使用 `bpy`。
+
+## 用法
+
+```sh
+# 模型已经摆好角度、抬好高度
+$PY supportgen.py model.stl -o supports.stl
+
+# 把模型抬高 4 mm，同时输出"模型 + 支撑"的合并文件和查看数据
+$PY supportgen.py model.stl --lift 4 -o supports.stl --merged print.stl --view out/model
+
+# 改参数
+$PY supportgen.py model.stl --set self_angle=50 --set radius=2.5
+```
+
+支撑是很多个互相重叠、并且和模型相接的封闭小壳，切片软件切片时会把它们合并。
+
+### 从 glb 开始
+
+出模工具（Tripo 等）导出的 glb 一般不能直接用：大小不对、不一定是封闭的实心、也没有摆好角度。`prepare_model.py` 一步处理完：
+
+```sh
+# 缩到 150 mm 高、转成实心、后仰 30°、抬高 4 mm
+$PY prepare_model.py figure.glb figure.stl --height 150 --lean 30 --lift 4
+```
+
+它会打印模型站立时的"上方向"，传给 `supportgen.py` 的 `--up`，查看网页里就能标出接触点落在朝下的面还是侧面。
+
+### 试一下示例
+
+```sh
+$PY examples/make_figure.py                        # 生成 examples/figure.stl（上面图里的人形，不需要下载）
+$PY supportgen.py examples/figure.stl -o examples/figure-supports.stl --view examples/figure --up 0,0.4226,0.9063
+python3 -m http.server 8000                        # 然后打开 http://127.0.0.1:8000/viewer.html?data=examples/figure
+```
+
+`examples/make_gnome.py` 是另一个例子：从 Poly Haven 下载一个真实的模型（花园地精，CC0）并转成可打印的实心 STL。
+
+### 查看网页
+
+`viewer.html?data=<前缀>` 显示模型、支撑和接触点（按所在面的坡度上色；紫色 = 没加支撑，青色 = 支撑落在模型上）
+以及全部统计。浏览器不允许直接读本地文件，所以要起一个本地网页服务。
+
+### 和 ELEGOO SatelLite 对比
+
+在 SatelLite 里加好支撑，用「导出模型和支撑」导出一个 STL，然后：
+
+```sh
+$PY compare_satellite.py export.stl --view out/compare      # 查看网页里两边并排显示
+```
+
+### 其它脚本
+
+| 文件 | 用途 |
+|---|---|
+| `prepare_model.py` | 把 glb / gltf / stl 缩放、转成实心、摆角度、抬高 |
+| `orient_sweep.py` | 对一组摆放角度（左右转 × 后仰）各跑一遍，列出接触点和体积 |
+| `run_models.py` | 对一批 STL 各输出一行汇总 |
+| `test_supportgen.py` | 13 个答案已知的测试模型，每次改动后都跑一遍 |
+| `solids.py` | 用方块、圆柱、球拼出测试模型 |
+
+## 作为 skill 使用
+
+把仓库克隆到 skills 目录，之后对 Claude 说"给这个模型加支撑"之类的话，它就会按 `SKILL.md` 调用这里的脚本：
+
+```sh
+git clone https://github.com/mmooyyii/resin-supports-skill ~/.claude/skills/resin-supports
+```
+
+## 参数
+
+都在 `supportgen.py` 开头的 `class Params` 里。最重要的几个：
+
+| 名字 | 默认值 | 含义 |
+|---|---|---|
+| `self_angle` | 55° | 比这更陡的面（和水平面的夹角）不因悬垂加点 |
+| `cantilever` | 1.2 mm | 单独一层最多比下一层多伸出多少 |
+| `radius` | 2.8 mm | 一个接触点能管多远；也是平面上的点间距 |
+| `area_per_point` | 11.1 mm² | 一个接触点能拉住多大的层面积 |
+| `tip_d` | 0.4 mm | 接触点直径 |
+| `trunk_d` / `trunk_top_d` | 3 / 2 mm | 主干底部 / 顶部直径 |
+| `gap_min` | 4 mm | 比这更窄的缝隙里不加需要拆的支撑 |
+| `land_exposure_max` | 0.25 | 落点要藏得多深，才允许支撑落在模型上 |
+
+`self_angle` 和 `area_per_point` 取自 PrusaSlicer 的 SLA 默认值；所有数值都没有在具体的机器和树脂上测过，需要打试件来定。
+
+## 测试
+
+```sh
+$PY test_supportgen.py
+```
+
+13 个用简单形状拼出来的模型：贴平台的方块不需要支撑；1 mm 的台阶不需要、6 mm 的需要；悬空的吊柱必须撑住；
+封闭盒子里的支撑要落在盒底，不能从排液孔钻出去；等等。每个测试还统一检查：支撑不碰模型、没有接不上的点、
+每个孤岛都有点、满足离型力的要求。
+
+## 已知的不足
+
+- 没有经过打印验证，参数只是参考了 PrusaSlicer 的默认值。
+- 接触点还不会主动挪到不显眼的面上（只有落在模型上的支撑会挑隐蔽的位置）。
+- "没加"的点是真实存在的无支撑悬空，需要自己看一遍。
+- 没有自动选摆放角度（`orient_sweep.py` 只是把候选列出来）。
+- 只支持二进制 STL，一个文件一个零件。
+- 细枝从主干直接连到每个尖头，还没有合并成分叉的树。
+
+## 致谢
+
+逐层分析孤岛和悬垂、以及离型力规则的思路来自 [PrusaSlicer](https://github.com/prusa3d/PrusaSlicer) 的 SLA
+支撑生成，没有使用它的代码。体素化使用 [OpenVDB](https://www.openvdb.org/)，查看网页使用 [three.js](https://threejs.org/)。
+
+## 协议
+
+[MIT](LICENSE)。示例里的花园地精模型来自 Poly Haven，协议是 CC0，不包含在本仓库里，由脚本下载。

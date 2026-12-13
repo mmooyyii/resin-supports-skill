@@ -1,0 +1,353 @@
+"""Synthetic test models with known answers for supportgen.
+
+run: python test_supportgen.py [name-filter]
+
+Every model is built from simple shapes (boxes, cylinders, spheres) by adding and
+subtracting them on a 0.2 mm grid, so the right answer is known in advance.
+"""
+import math
+import sys
+import time
+
+import numpy as np
+
+import supportgen as sg
+from solids import Solid
+
+P = sg.Params
+
+
+# ------------------------------------------------------------------ checks
+def islands_independent(V, F, h=0.25):
+    """Lowest point of every region that starts in mid-air (a separate, simple implementation)."""
+    vox = sg.Vox(V, F, h, shift=(0.37, 0.41, 0.5))
+    sol = vox.slab(0, vox.shape[2]) < 0
+    out = []
+    for k in range(sol.shape[2]):
+        L = sol[:, :, k]
+        if not L.any() or (vox.lo[2] + k) * h - vox.shift[2] <= P.plate_tol:
+            continue
+        cur = L & sol[:, :, k - 1] if k else np.zeros_like(L)
+        while True:
+            nb = sg._dilate(cur) & L
+            if (nb == cur).all():
+                break
+            cur = nb
+        rest = L & ~cur
+        while rest.any():
+            blob = np.zeros_like(rest)
+            p = np.argwhere(rest)[0]
+            blob[p[0], p[1]] = True
+            while True:
+                nb = sg._dilate(blob) & rest
+                if (nb == blob).all():
+                    break
+                blob = nb
+            q = np.argwhere(blob)
+            c = q[np.argmin(((q - q.mean(0)) ** 2).sum(1))]          # a voxel of the blob, not its (possibly empty) centre
+            out.append((vox.world((c[0], c[1], k)), [vox.world((a[0], a[1], k)) for a in q[::7]]))
+            rest &= ~blob
+    return out
+
+
+class Result:
+    def __init__(self, V, F, lift):
+        self.V = V - [0, 0, V[:, 2].min() - lift]
+        self.F = F
+        self.contacts, self.info, self.st = sg.generate(self.V, self.F, log=lambda *a: None)
+        self.s = self.st['stats']
+        self.pos = np.array([c['pos'] for c in self.contacts]).reshape(-1, 3)
+        self.kind = np.array([c['kind'] for c in self.contacts])
+        self.n = len(self.contacts)
+
+    def common(self):
+        """Things that must hold for every model. Returns a list of problems."""
+        bad = []
+        col = sg.Collision(self.V, self.F, P.coarse)
+        if self.info['force_deficit'] > 0:
+            bad.append('peel force: %d points missing' % self.info['force_deficit'])
+        if self.s['n_unrouted']:
+            bad.append('%d contacts without a route' % self.s['n_unrouted'])
+        if self.n and np.abs(col.sdf(self.pos)).max() > 0.5:
+            bad.append('a contact is %.2f mm away from the surface' % np.abs(col.sdf(self.pos)).max())
+        for (p0, p1, r0, r1), k in zip(self.st['prims'], self.st['kinds']):
+            if min(p0[2], p1[2]) < -1e-6:
+                bad.append('%s goes below the plate' % k)
+                break
+        worst = 9.0
+        for (p0, p1, r0, r1), k in zip(self.st['prims'], self.st['kinds']):
+            if k in ('tips', 'pads', 'raft', 'landed'):
+                continue
+            L = np.linalg.norm(p1 - p0)
+            t = np.linspace(0, 1, 60)
+            t = t[(1 - t) * L >= 1.5] if L > 2 else t[:1]
+            d = col.sdf(p0 + (p1 - p0) * t[:, None])
+            worst = min(worst, float((np.where(d >= 3.9, 99.0, d) - (r0 + (r1 - r0) * t)).min()))
+        if worst < 0.2:
+            bad.append('structure comes within %.2f mm of the model' % worst)
+        isl = islands_independent(self.V, self.F)
+        for q, cells in isl:
+            if not self.n or min(np.linalg.norm(self.pos - c, axis=1).min() for c in cells) > 2.0:
+                bad.append('island at %s has no contact within 2 mm' % q.round(1).tolist())
+                break
+        self.n_islands_independent = len(isl)
+        if self.n > 1:
+            D = np.linalg.norm(self.pos[:, None] - self.pos[None], axis=2) + np.eye(self.n) * 9
+            if D.min() < 0.3:
+                bad.append('two contacts only %.2f mm apart' % D.min())
+        return bad
+
+
+TESTS = []
+
+
+def test(f):
+    TESTS.append(f)
+    return f
+
+
+def expect(cond, msg, bad):
+    if not cond:
+        bad.append(msg)
+
+
+# ------------------------------------------------------------------- cases
+@test
+def cube_on_plate():
+    """A cube standing on the plate needs nothing."""
+    s = _solid((-12, -12, -1), (12, 12, 22))
+    s.add(s.box((-10, -10, 0), (10, 10, 20)))
+    r = Result(*s.mesh(), lift=0)
+    bad = r.common()
+    expect(r.n == 0, 'expected 0 contacts, got %d' % r.n, bad)
+    return r, bad
+
+
+def _solid(lo, hi):
+    return Solid(lo, hi)
+
+
+@test
+def cube_lifted():
+    """Flat 20 x 20 underside: evenly covered, enough points for the peel force, all standing on the plate."""
+    s = _solid((-12, -12, -2), (12, 12, 22))
+    s.add(s.box((-10, -10, 0), (10, 10, 20)))
+    r = Result(*s.mesh(), lift=5)
+    bad = r.common()
+    expect(36 <= r.n <= 90, 'expected 36..90 contacts, got %d' % r.n, bad)
+    gx, gy = np.meshgrid(np.linspace(-9.5, 9.5, 20), np.linspace(-9.5, 9.5, 20))
+    d = np.sqrt((gx.ravel()[:, None] - r.pos[:, 0]) ** 2 + (gy.ravel()[:, None] - r.pos[:, 1]) ** 2).min(1) if r.n else np.array([99.0])
+    expect(d.max() <= P.radius + 0.6, 'a spot on the underside is %.1f mm from the nearest contact' % d.max(), bad)
+    expect(r.s['n_landed'] == 0 and r.s['n_left_out'] == 0, 'nothing should land on the model or be left out', bad)
+    return r, bad
+
+
+@test
+def sphere_lifted():
+    """One island at the bottom; the peel-force rule decides the rest (largest layer 314 mm2 -> 29 points)."""
+    s = _solid((-12, -12, -12), (12, 12, 12))
+    s.add(s.sphere((0, 0, 0), 10))
+    r = Result(*s.mesh(), lift=5)
+    bad = r.common()
+    expect((r.kind == 'island').sum() == 1, 'expected 1 island, got %d' % (r.kind == 'island').sum(), bad)
+    expect(29 <= r.n <= 60, 'expected 29..60 contacts, got %d' % r.n, bad)
+    expect(r.n == 0 or r.pos[:, 2].max() <= 5 + 10 + 0.5, 'no contact should sit above the equator', bad)
+    return r, bad
+
+
+@test
+def cone_tip_down():
+    """Walls at 60 deg need no points of their own: 1 island, the rest only for the peel force."""
+    s = _solid((-14, -14, -1), (14, 14, 22))
+    s.add(s.cone_z((0, 0, 0), 30, 20))
+    r = Result(*s.mesh(), lift=5)
+    bad = r.common()
+    expect((r.kind == 'island').sum() == 1, 'expected 1 island, got %d' % (r.kind == 'island').sum(), bad)
+    expect((r.kind == 'overhang').sum() == 0, 'steep walls got %d overhang points' % (r.kind == 'overhang').sum(), bad)
+    return r, bad
+
+
+def _slope(angle):
+    s = _solid((-22, -12, -22), (22, 12, 22))
+    a = math.radians(angle)
+    n = (-math.sin(a), 0, math.cos(a))                       # slab normal
+    f = np.maximum(np.abs(s.half_space(n, 0)) - 1.5, 0) + 0  # 3 mm thick slab through the origin
+    f = np.maximum(np.abs(s.half_space(n, 0)) - 1.5, np.maximum(np.abs(s.half_space((math.cos(a), 0, math.sin(a)), 0)) - 15, np.abs(s.Y) - 10)).astype(np.float32)
+    s.add(f)
+    return Result(*s.mesh(), lift=5)
+
+
+@test
+def slopes():
+    """A 30 x 20 slab at different angles: the flatter, the more points on its underside; none at 65 deg.
+    (The narrow end face of the slab is a separate, flatter surface and may get its own points.)"""
+    bad, counts = [], {}
+    last = None
+    for ang in (5, 15, 25, 35, 50, 65):
+        r = _slope(ang)
+        bad += ['%d deg: %s' % (ang, b) for b in r.common()]
+        a = math.radians(ang)
+        nrm = np.array([c['normal'] for c in r.contacts]).reshape(-1, 3)
+        on_under = (nrm @ np.array([math.sin(a), 0, -math.cos(a)]) > 0.8) if r.n else np.zeros(0, bool)
+        above = (r.pos[:, 2] > r.V[:, 2].min() + 1.5) if r.n else np.zeros(0, bool)   # the lowest edge is a line in mid-air and gets its own points
+        counts[ang] = (r.n, int(((r.kind == 'overhang') & on_under & above).sum()))   # points on the big underside only
+        last = r
+    ov = [counts[a][1] for a in (5, 15, 25, 35, 50, 65)]
+    tot = [counts[a][0] for a in (5, 15, 25, 35, 50, 65)]
+    expect(all(tot[i] >= tot[i + 1] for i in range(len(tot) - 1)), 'contacts should not increase with the angle: %s' % tot, bad)
+    expect(ov[-1] == 0, 'no overhang points expected at 65 deg (steeper than the self-supporting angle): %s' % ov, bad)
+    expect(tot[0] >= 50, 'a nearly flat 600 mm2 underside needs at least 50 points, got %d' % tot[0], bad)
+    last.note = 'angle: (contacts, overhang points on the underside) %s' % counts
+    return last, bad
+
+
+def _shelf(length):
+    s = _solid((-8, -12, -1), (5 + length + 3, 12, 32))
+    s.add(s.box((-5, -10, 0), (5, 10, 30)))
+    s.add(s.box((5, -10, 15), (5 + length, 10, 18)))
+    return Result(*s.mesh(), lift=0)
+
+
+@test
+def shelf_short_and_long():
+    """A 1 mm ledge needs nothing; a 6 mm shelf gets a row of points under it, standing on the plate."""
+    r1 = _shelf(1.0)
+    bad = ['1 mm: ' + b for b in r1.common()]
+    expect(r1.n == 0, '1 mm ledge: expected 0 contacts, got %d' % r1.n, bad)
+    r6 = _shelf(6.0)
+    bad += ['6 mm: ' + b for b in r6.common()]
+    expect(4 <= r6.n <= 30, '6 mm shelf: expected 4..30 contacts, got %d' % r6.n, bad)
+    expect(r6.n == 0 or (np.abs(r6.pos[:, 2] - 15) < 0.6).all(), '6 mm shelf: all contacts should be on the underside (z = 15)', bad)
+    expect(r6.s['n_landed'] == 0, '6 mm shelf: nothing should land on the model', bad)
+    r6.note = '1 mm ledge: %d contacts; 6 mm shelf: %d' % (r1.n, r6.n)
+    return r6, bad
+
+
+@test
+def bridge():
+    """Two posts and a 30 mm lintel on the plate: the underside of the lintel is supported from the plate."""
+    s = _solid((-22, -7, -1), (22, 7, 26))
+    s.add(s.box((-20, -5, 0), (-15, 5, 20))).add(s.box((15, -5, 0), (20, 5, 20))).add(s.box((-20, -5, 20), (20, 5, 24)))
+    r = Result(*s.mesh(), lift=0)
+    bad = r.common()
+    expect(8 <= r.n <= 60, 'expected 8..60 contacts, got %d' % r.n, bad)
+    expect(r.n == 0 or (np.abs(r.pos[:, 2] - 20) < 0.6).all(), 'all contacts should be under the lintel (z = 20)', bad)
+    return r, bad
+
+
+@test
+def hanging_island():
+    """A pin hanging from a lintel starts in mid-air: it must get a contact at its lowest point."""
+    s = _solid((-22, -7, -1), (22, 7, 34))
+    s.add(s.box((-20, -5, 0), (-15, 5, 30))).add(s.box((15, -5, 0), (20, 5, 30))).add(s.box((-20, -5, 30), (20, 5, 33)))
+    s.add(s.cyl_z((0, 0), 2, 18, 30))
+    r = Result(*s.mesh(), lift=0)
+    bad = r.common()
+    isl = r.pos[r.kind == 'island']
+    expect(len(isl) >= 1 and np.linalg.norm(isl - [0, 0, 18], axis=1).min() < 1.5, 'no island contact at the tip of the pin (0, 0, 18)', bad)
+    return r, bad
+
+
+@test
+def rod():
+    """A horizontal 2 mm rod, 20 mm long, fixed at one end: points along its underside."""
+    s = _solid((-8, -8, -1), (28, 8, 26))
+    s.add(s.box((-5, -5, 0), (5, 5, 25))).add(s.cyl_x((0, 20), 1.0, 5, 25))
+    r = Result(*s.mesh(), lift=0)
+    bad = r.common()
+    expect(4 <= r.n <= 12, 'expected 4..12 contacts, got %d' % r.n, bad)
+    expect(r.n == 0 or (r.pos[:, 0] > 4).all(), 'contacts should be under the rod', bad)
+    return r, bad
+
+
+@test
+def hollow_box():
+    """Closed box with a small drain hole: the ceiling inside can only be held by struts standing on the floor inside."""
+    s = _solid((-17, -17, -1), (17, 17, 32))
+    s.add(s.box((-15, -15, 0), (15, 15, 30))).cut(s.box((-12, -12, 3), (12, 12, 27))).cut(s.cyl_z((0, 0), 2, -1, 4))
+    r = Result(*s.mesh(), lift=5)
+    bad = r.common()
+    inside = (np.abs(r.pos[:, 2] - (5 + 27)) < 0.8) if r.n else np.array([], bool)
+    expect(inside.sum() >= 15, 'the 24 x 24 ceiling inside needs at least 15 points, got %d' % inside.sum(), bad)
+    expect(r.s['n_landed'] >= 10, 'expected struts standing on the floor inside, got %d' % r.s['n_landed'], bad)
+    expect(r.s['n_left_out'] == 0, '%d points left out; inside a closed box every landing spot is hidden' % r.s['n_left_out'], bad)
+    return r, bad
+
+
+@test
+def mushroom_over_base():
+    """A wide cap above a base (like a cloak over a pedestal): the plate under the cap is blocked by the base."""
+    s = _solid((-22, -22, -1), (22, 22, 30))
+    s.add(s.box((-20, -20, 0), (20, 20, 5))).add(s.cyl_z((0, 0), 3, 5, 25)).add(s.cyl_z((0, 0), 18, 25, 28))
+    r = Result(*s.mesh(), lift=5)
+    bad = r.common()
+    under = (np.abs(r.pos[:, 2] - (5 + 25)) < 0.8) if r.n else np.array([], bool)
+    expect(under.sum() >= 25, 'the underside of the cap (about 990 mm2) needs at least 25 points, got %d' % under.sum(), bad)
+    r.note = 'under the cap %d; on the model %d, left out %d' % (under.sum(), r.s['n_landed'], r.s['n_left_out'])
+    return r, bad
+
+
+def _recess(kind):
+    s = _solid((-12, -7, -1), (12, 7, 32))
+    s.add(s.box((-10, -5, 0), (10, 5, 30)))
+    if kind == 'dimple':
+        s.cut(s.sphere((0, -5, 15), 1.5))                   # shallow round dimple
+    else:
+        s.cut(s.box((-4, -6, 12), (4, 1, 18)))              # 8 wide, 6 deep, flat ceiling
+    return Result(*s.mesh(), lift=0)
+
+
+@test
+def recesses():
+    """A shallow dimple in a wall (like an eye socket) needs nothing; a deep flat-roofed recess does."""
+    r1 = _recess('dimple')
+    bad = ['dimple: ' + b for b in r1.common()]
+    expect(r1.n == 0, 'dimple: expected 0 contacts, got %d' % r1.n, bad)
+    r2 = _recess('box')
+    bad += ['recess: ' + b for b in r2.common()]
+    expect(r2.n >= 2, 'recess with a 8 x 6 flat ceiling: expected at least 2 contacts, got %d' % r2.n, bad)
+    r2.note = 'dimple: %d contacts; recess: %d (on the model %d, left out %d)' % (r1.n, r2.n, r2.s['n_landed'], r2.s['n_left_out'])
+    return r2, bad
+
+
+@test
+def repeatable():
+    """Same input, same output."""
+    s = _solid((-12, -12, -12), (12, 12, 12))
+    s.add(s.sphere((0, 0, 0), 10))
+    V, F = s.mesh()
+    a, b = Result(V, F, 5), Result(V, F, 5)
+    bad = []
+    expect(a.n == b.n and np.allclose(a.pos, b.pos), 'two runs gave different contacts', bad)
+    expect(a.s['volume_total_cm3'] == b.s['volume_total_cm3'], 'two runs gave different structures', bad)
+    return a, bad
+
+
+def main():
+    flt = sys.argv[1] if len(sys.argv) > 1 else ''
+    failed = 0
+    for f in TESTS:
+        if flt not in f.__name__:
+            continue
+        t0 = time.time()
+        try:
+            r, bad = f()
+            s = r.s
+            line = '%d contacts, %d trunks, %d pillars, on model %d, left out %d, %.2f cm3' % (
+                r.n, s['n_trunks'], s['n_pillars'], s['n_landed'], s['n_left_out'], s['volume_total_cm3'])
+            note = getattr(r, 'note', '')
+        except Exception as e:                      # a crash is a failed test, keep going
+            import traceback
+            bad, line, note = ['crashed: %r' % e, traceback.format_exc().splitlines()[-3].strip()], '', ''
+        print('%s  %-22s %s  (%.0fs)' % ('PASS' if not bad else 'FAIL', f.__name__, line, time.time() - t0))
+        if note:
+            print('      ' + note)
+        for b in bad:
+            print('      - ' + b)
+        failed += bool(bad)
+    print('%d of %d failed' % (failed, len([f for f in TESTS if flt in f.__name__])))
+    return failed
+
+
+if __name__ == '__main__':
+    sys.exit(1 if main() else 0)

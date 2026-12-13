@@ -1,0 +1,207 @@
+# resin-supports-skill
+
+Support generation for resin (MSLA) 3D printing, written to get **fewer contact points** and
+**supports that are easier to cut away** than the automatic supports of a slicer.
+
+[中文说明](README.zh-CN.md)
+
+Works as a plain command-line tool and as a skill for [Claude Code](https://claude.com/claude-code) (see *Use as a skill* below).
+
+![left: this tool, right: ELEGOO SatelLite](docs/compare-front.png)
+
+Same model, same orientation. **Left (green): this tool. Right (blue): the automatic supports of ELEGOO SatelLite 1.0
+with default settings.**
+
+| | SatelLite | this tool |
+|---|---|---|
+| contact points | 253 | 147 |
+| support volume | 11.0 cm³ | 5.5 cm³ |
+| contacts on sideways surfaces | 21 | 0 |
+
+<details><summary>Back view, and more views of this tool's result</summary>
+
+![back](docs/compare-back.png)
+
+| model | with supports | back | from below |
+|---|---|---|---|
+| ![](docs/figure-model.png) | ![](docs/figure-front.png) | ![](docs/figure-back.png) | ![](docs/figure-below.png) |
+
+</details>
+
+The example model is a slender figure built by a script (`examples/make_figure.py`), 14 cm tall, 22 cm³, leaned back
+25°. It collects the things that are hard to support: a wide hat brim, an outstretched arm, a cloak that is open
+underneath, thin legs and a long thin staff. Contact colours show how flat the surface is (red = flattest).
+
+> **Status: experimental.** The default parameters have **not** been validated by printing.
+> Fewer supports mean a higher risk of a failed print. Look at the result in the viewer and
+> run an island check in your slicer before you print anything made with this tool.
+
+## What it does
+
+Input: a closed STL in millimetres, already in print orientation, build plate at `z = 0`.
+Output: an STL with the supports, statistics, and optionally data for the 3D viewer.
+
+1. **Contact points** — the model is analysed layer by layer on a 0.25 mm voxel grid.
+   - An *island* (a region that starts in mid-air) always gets a point.
+   - A single layer may stick out past the layer below by `cantilever` (1.2 mm).
+   - On a slope, only the part of each layer's overhang beyond what a `self_angle` (55°) slope would
+     give is counted; when it adds up to `radius` (2.8 mm) a point is placed. Flat surfaces get
+     points every ~2.8 mm, steeper ones fewer, surfaces steeper than 55° none.
+   - Every layer needs one point per `area_per_point` (11.1 mm²) of its area at or below it, so the
+     part is not pulled off its supports. Missing points are added at that height.
+2. **Structure** — every contact gets a thin tip (0.4 mm at the model).
+   - Tips are joined by branches (45° or steeper) to tapered vertical **trunks** standing on the plate;
+     low tips get their own pillar. Tall trunks are braced, all feet are tied together by flat bars.
+   - A tip that cannot reach the plate is routed around the model.
+   - As a last resort a short strut stands **on the model**, but only on a well hidden spot.
+   - Points in a gap too narrow to cut a support out again, or whose only landing spots are in plain
+     sight, are **left out and reported** — except islands, which are always held.
+   - Inside a closed cavity (hollowed model) supports stay inside and stand on the cavity floor.
+
+## A second comparison
+
+An 18 cm one-piece figure (64 cm³), same orientation, again against SatelLite's automatic supports:
+
+| | SatelLite | this tool |
+|---|---|---|
+| contact points | 541 | 214 |
+| support volume | 40.8 cm³ | 9.3 cm³ |
+| contacts on side- or up-facing surfaces | 27 | 0 |
+
+These are geometric comparisons only. Whether the smaller number of points holds the print has not been tested.
+
+## Requirements
+
+Python 3 with `numpy` and `pyopenvdb`. Both ship with Blender, so the easiest way is Blender's
+bundled Python (tested with Blender 5.2 on macOS):
+
+```sh
+# macOS
+PY="/Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13"
+# Windows: <Blender>\5.2\python\bin\python.exe      Linux: <blender>/5.2/python/bin/python3.13
+```
+
+Blender itself is not started and `bpy` is not used.
+
+## Usage
+
+```sh
+# supports for a model that is already oriented and lifted
+$PY supportgen.py model.stl -o supports.stl
+
+# lift the model 4 mm, also write model + supports in one file and data for the viewer
+$PY supportgen.py model.stl --lift 4 -o supports.stl --merged print.stl --view out/model
+
+# change parameters
+$PY supportgen.py model.stl --set self_angle=50 --set radius=2.5
+```
+
+The supports are many closed shells that overlap each other and touch the model; slicers merge
+them when slicing.
+
+### Starting from a glb
+
+A glb from a model generator (Tripo etc.) is usually not ready: wrong size, not always one closed
+solid, not oriented. `prepare_model.py` does all of that in one step:
+
+```sh
+# scale to 150 mm, make it one solid, lean it back 30 degrees, lift it 4 mm
+$PY prepare_model.py figure.glb figure.stl --height 150 --lean 30 --lift 4
+```
+
+It prints the model's "up" direction; pass it to `supportgen.py --up` so the viewer can tell whether a
+contact sits on a downward or a sideways surface.
+
+### Try the demo
+
+```sh
+$PY examples/make_figure.py                        # builds examples/figure.stl (the figure above, no download)
+$PY supportgen.py examples/figure.stl -o examples/figure-supports.stl --view examples/figure --up 0,0.4226,0.9063
+python3 -m http.server 8000                        # then open http://127.0.0.1:8000/viewer.html?data=examples/figure
+```
+
+`examples/make_gnome.py` is a second example: it downloads a real-world model (the Garden Gnome from Poly Haven,
+CC0) and turns it into a printable solid STL.
+
+### Viewer
+
+`viewer.html?data=<prefix>` shows the model, the supports and the contact points (coloured by the
+slope of the surface; magenta = left out, cyan = strut standing on the model) with all statistics.
+It needs a local web server because browsers do not load files from `file://`.
+
+### Compare with ELEGOO SatelLite
+
+Add supports in SatelLite, use *export model and supports* to get one STL, then:
+
+```sh
+$PY compare_satellite.py export.stl --view out/compare      # viewer shows both side by side
+```
+
+### Other scripts
+
+| file | purpose |
+|---|---|
+| `prepare_model.py` | scale, solidify, orient and lift a glb / gltf / stl |
+| `orient_sweep.py` | run the algorithm for a grid of orientations (turn × lean) and list contacts / volume |
+| `run_models.py` | one summary line per model for a list of STL files |
+| `test_supportgen.py` | 13 synthetic models with known answers; run it after every change |
+| `solids.py` | builds the test solids from boxes, cylinders, spheres |
+
+## Use as a skill
+
+Clone the repository into your skills folder; Claude then follows `SKILL.md` when you ask it to add
+supports to a model:
+
+```sh
+git clone https://github.com/mmooyyii/resin-supports-skill ~/.claude/skills/resin-supports
+```
+
+## Parameters
+
+All in `class Params` at the top of `supportgen.py`. The ones that matter most:
+
+| name | default | meaning |
+|---|---|---|
+| `self_angle` | 55° | surfaces steeper than this (from horizontal) need no points of their own |
+| `cantilever` | 1.2 mm | how far one layer may stick out past the layer below |
+| `radius` | 2.8 mm | distance a contact point holds; spacing on flat surfaces |
+| `area_per_point` | 11.1 mm² | layer area one contact can hold against the peel force |
+| `tip_d` | 0.4 mm | contact diameter |
+| `trunk_d` / `trunk_top_d` | 3 / 2 mm | trunk diameter at the bottom / top |
+| `gap_min` | 4 mm | gaps narrower than this get no removable supports |
+| `land_exposure_max` | 0.25 | how hidden a spot must be before a strut may stand on it |
+
+`self_angle` and `area_per_point` are taken from PrusaSlicer's SLA defaults; none of the values
+has been measured on a specific printer or resin. They need a calibration print.
+
+## Tests
+
+```sh
+$PY test_supportgen.py
+```
+
+Thirteen models built from simple shapes: a cube on the plate needs nothing, a 1 mm ledge needs
+nothing but a 6 mm shelf does, a pin hanging in mid-air must be held, supports inside a closed box
+must stand on its floor and not leave through the drain hole, and so on. Every test also checks
+that nothing touches the model, nothing is left without a route, every island is held and the
+peel-force rule is met.
+
+## Known limits
+
+- Not validated by printing. Parameters are guesses backed by PrusaSlicer's defaults.
+- Contacts are not yet moved towards less visible surfaces (only struts standing on the model are).
+- Left-out points are real unsupported overhangs; check them.
+- No built-in orientation optimiser (`orient_sweep.py` only lists candidates).
+- Binary STL only. One part per file.
+- Branches go straight from the trunk to each tip; they are not merged into sub-branches yet.
+
+## Acknowledgements
+
+The layer-by-layer island / overhang analysis and the peel-force rule follow ideas used in
+[PrusaSlicer](https://github.com/prusa3d/PrusaSlicer)'s SLA support generator; no code was taken
+from it. Voxelisation uses [OpenVDB](https://www.openvdb.org/), the viewer uses
+[three.js](https://threejs.org/).
+
+## License
+
+[MIT](LICENSE). The Garden Gnome used in the example is CC0 from Poly Haven; it is not part of this repository and is downloaded by the script.

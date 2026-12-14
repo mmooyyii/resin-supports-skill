@@ -45,10 +45,11 @@ The tool prints something like:
 contact points      214  (islands 21, added for the peel force 36)
 structure           16 trunks, 24 single pillars, 16 braces
 standing on model   0
-left out            3  (gap too narrow 3, only visible landing spots 0)
+left out            3  (gap too narrow 3, deep in a hole 0, only visible landing spots 0)
 without a route     0
 support volume      9.3 cm3  (...)
 largest layer       913 mm2,  points missing for the peel force: 0
+check of the result 0 island(s) left in model + supports
 ```
 
 Report these to the user in plain words, and always point out:
@@ -56,6 +57,8 @@ Report these to the user in plain words, and always point out:
 - **left out** > 0: these are real overhangs that got no support (in a slit too narrow to cut a
   support out again, or where a strut could only stand on a visible surface). The user must look at
   them (large magenta dots in the viewer) and decide.
+- **check of the result** > 0: parts that would still be printed in mid-air (listed with position
+  and size). This must be 0 before printing; `check_islands.py merged.stl` repeats the check on a file.
 - **standing on model** > 0: struts that stand on the model itself (cyan dots); they leave a mark
   where they stand, chosen to be well hidden.
 - **without a route** or **points missing for the peel force** > 0: the result is not usable as is.

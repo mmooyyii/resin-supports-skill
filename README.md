@@ -14,8 +14,8 @@ with default settings.**
 
 | | SatelLite | this tool |
 |---|---|---|
-| contact points | 253 | 147 |
-| support volume | 11.0 cm³ | 5.5 cm³ |
+| contact points | 253 | 146 |
+| support volume (with the pads on the plate) | 11.0 cm³ | 6.7 cm³ |
 | contacts on sideways surfaces | 21 | 0 |
 
 <details><summary>Back view, and more views of this tool's result</summary>
@@ -54,9 +54,15 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
      low tips get their own pillar. Tall trunks are braced, all feet are tied together by flat bars.
    - A tip that cannot reach the plate is routed around the model.
    - As a last resort a short strut stands **on the model**, but only on a well hidden spot.
-   - Points in a gap too narrow to cut a support out again, or whose only landing spots are in plain
-     sight, are **left out and reported** — except islands, which are always held.
+   - Points in a gap too narrow to cut a support out again, deep in a hole, or whose only landing spots
+     are in plain sight, are **left out and reported** — except islands, which are always held. A point that
+     was only added for the peel force is placed somewhere else instead.
    - Inside a closed cavity (hollowed model) supports stay inside and stand on the cavity floor.
+   - Pads and the bars between them are 0.8 mm thick and narrower at the plate, so a scraper gets under them
+     and the whole base comes off in one piece.
+3. **Check of the result** — model + supports are cut into 0.1 mm layers once more by a separate pass that
+   shares nothing with step 1: whatever would still be printed in mid-air gets a support of its own, and the
+   report says how many islands are left (`check_islands.py` runs the same check on any STL).
 
 ## A second comparison
 
@@ -144,6 +150,7 @@ $PY compare_satellite.py export.stl --view out/compare      # viewer shows both 
 | `prepare_model.py` | scale, solidify, orient and lift a glb / gltf / stl |
 | `orient_sweep.py` | run the algorithm for a grid of orientations (turn × lean) and list contacts / volume |
 | `run_models.py` | one summary line per model for a list of STL files |
+| `check_islands.py` | independent check of any model + supports STL: lists what would be printed in mid-air |
 | `test_supportgen.py` | 13 synthetic models with known answers; run it after every change |
 | `solids.py` | builds the test solids from boxes, cylinders, spheres |
 

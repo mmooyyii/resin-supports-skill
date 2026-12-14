@@ -82,6 +82,7 @@ const BASE = q.get('data') || 'examples/figure';
 const SLOPE = [ [15,'under 15°',0xe5484d], [30,'15°–30°',0xf28c28], [45,'30°–45°',0xf2d94c], [181,'45° and steeper',0x8fd694] ];
 const C_LAND = 0x35d0e0, C_OUT = 0xd94fe0;
 // extra switches for screenshots: ui=0 hides the panels, model=0 / supports=0 / contacts=0 hide a layer, zoom=1.5 moves closer
+// close-up: at=x,y,z (mm) looks at that point, from=dx,dy,dz is the direction from it to the eye, span=20 is the width in view
 if (q.get('ui') === '0') { document.getElementById('side').style.display = 'none'; document.querySelector('.bar').style.display = 'none'; document.getElementById('tag').style.display = 'none'; }
 const view = document.getElementById('view');
 const renderer = new THREE.WebGLRenderer({ antialias:true, preserveDrawingBuffer:true });
@@ -134,7 +135,15 @@ function setView(v) {
   const d = new THREE.Vector3(...(dirs[v] || dirs.front)).normalize();
   const w = mode === 'both' ? size + shift : size;
   const dist = w / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) * 1.15 / Math.min(1, camera.aspect / 1.2) / (parseFloat(q.get('zoom')) || 1);
-  controls.target.copy(center); camera.position.copy(center).addScaledVector(d, dist); controls.update();
+  controls.target.copy(center); camera.position.copy(center).addScaledVector(d, dist);
+  if (q.get('at')) {              // close-up: at=x,y,z (mm, model coordinates), from=dx,dy,dz (direction to the eye), span=mm
+    const num = s => s.split(',').map(Number);
+    const t = toScene(num(q.get('at'))), f = num(q.get('from') || '0,-1,0.3');
+    const dir = new THREE.Vector3(f[0], f[2], -f[1]).normalize();
+    const span = (parseFloat(q.get('span')) || 20) * 0.001;
+    controls.target.copy(t); camera.position.copy(t).addScaledVector(dir, span / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))));
+  }
+  controls.update();
 }
 function vis() {
   for (const k of Object.keys(parts)) { parts[k].model.visible = cModel.checked; parts[k].sup.visible = cSup.checked; parts[k].pts.visible = cPts.checked; }
@@ -156,7 +165,7 @@ function fill(data) {
   const out = st.n_left_out + st.n_unrouted;
   if (out) {
     const w = document.getElementById('warn'); w.hidden = false;
-    w.innerHTML = `<b>${out}</b> contact point(s) got no support (large magenta dots): ${st.n_left_out_narrow} in a gap too narrow to cut a support out again, ` +
+    w.innerHTML = `<b>${out}</b> contact point(s) got no support (large magenta dots): ${st.n_left_out_narrow} in a gap too narrow to cut a support out again, ${st.n_left_out_hole || 0} deep in a hole, ` +
       `${st.n_left_out_visible} where a strut could only stand on a visible surface, ${st.n_unrouted} without any route. Check these spots before printing.`;
   }
   let h = x ? row(['', x.name, 'supportgen', 'change'], true) : '';
@@ -206,6 +215,7 @@ Promise.all([fetch(BASE + '.json').then(r => { if (!r.ok) throw new Error(BASE +
     parts.other = { model:model2, sup:other, pts:points(data.other.contacts, r) };
     gOther.add(model2, other, parts.other.pts);
     shift = box.getSize(new THREE.Vector3()).x * 1.25 + 0.02;
+    if (data.other.lift) gOther.position.y = data.other.lift * 0.001;   // the other program lifted the model higher
     document.getElementById('modes').innerHTML = `<button data-mode="ours">supportgen</button> <button data-mode="other">${otherName}</button> <button data-mode="both">side by side</button> <span class="sep"></span>`;
     document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => setMode(b.dataset.mode));
     if (!q.get('mode')) mode = 'both';

@@ -63,7 +63,8 @@ class Params:
     relax_branch_d = 1.5    # mm, branches of the relaxed passes are longer and flatter, so thicker
     foot_d = 6.0            # mm, trunk foot diameter
     foot_h = 4.0            # mm, trunk foot height
-    pad_h = 0.5             # mm, pad under every trunk / pillar
+    pad_h = 0.8             # mm, thickness of the pads and of the bars between them
+    pad_lip = 0.4           # mm, pads and bars are this much narrower at the plate: a lip for the scraper
     pillar_d = 1.2          # mm, single vertical pillar for low or lonely tips
     low_z = 8.0             # mm, tips lower than this get their own pillar
     clearance = 0.6         # mm, distance kept between structure and model
@@ -73,15 +74,22 @@ class Params:
     brace_span = 45.0       # mm, max distance between braced trunks
     brace_first = 12.0      # mm, height of the first brace
     brace_step = 30.0       # mm, vertical spacing of braces
-    raft_w = 3.0            # mm, width of the flat bars that tie the feet together
+    raft_w = 4.0            # mm, width of the flat bars that tie the feet together
+    raft_links = 2          # besides the spanning tree, every foot is tied to this many nearest feet
     land_reach = 40.0       # mm, a strut that lands on the model is at most this long
     land_angle = 30.0       # deg from horizontal, minimum steepness of such a strut
     land_d = 1.0            # mm, strut diameter
     land_tip_d = 0.5        # mm, diameter where the strut stands on the model
     land_exposure_max = 0.25  # a strut may only stand where at most this share of the outward directions is open
     enclosed_max = 0.03     # a tip from which at most this share of all directions is open counts as inside a cavity
+    land_open_min = 0.10    # a strut may only stand on the model where at least this share of all directions around its
+    land_open_reach = 8.0   # head is free for this many mm, so that a cutter can reach it (an island is held regardless)
     gap_min = 4.0           # mm, in a gap narrower than this a support could not be cut out again:
                             #     only islands get a pin there, other points are left out and reported
+    check_voxel = 0.1       # mm, voxel of the independent check of the result (model + supports cut into layers)
+    island_min = 0.1        # mm3 and
+    island_min_h = 0.3      # mm: an island left in the result gets a support if it is at least this big and stays
+                            # unsupported over at least this height (a flat patch that joins the layer above does not count)
     coarse = 0.5            # mm, voxel of the collision grid
     grid_step = 2.5         # mm, spacing of candidate trunk positions
 
@@ -234,11 +242,14 @@ def _dilate(a):
 
 
 # ----------------------------------------------------------- contact points
-def find_contacts(V, F, P=Params, log=print):
+def find_contacts(V, F, P=Params, log=print, avoid=None):
     """Layer analysis. Returns (contacts, info).
 
     contacts: list of dict(pos, normal, kind) with pos on the model surface.
+    avoid: (m,3) positions; points for the peel force keep `radius` away from them (spots where an earlier
+           run found that no support can be built).
     """
+    avoid = np.zeros((0, 3)) if avoid is None else np.asarray(avoid, float).reshape(-1, 3)
     t0 = time.time()
     h = P.voxel
     # flat faces at round heights (a base lifted by exactly 5 mm ...) must not coincide with a sample plane
@@ -330,6 +341,19 @@ def find_contacts(V, F, P=Params, log=print):
                 held_by_plate = True
             need = 0 if held_by_plate else int(math.ceil(areas[zz] / P.area_per_point)) - len(pts)
             fresh = Lc & ~seed
+            if need > 0 and len(avoid):
+                zw = (vox.lo[2] + zz) * h - vox.shift[2]
+                X = (np.arange(x0, x1) + vox.lo[0]) * h - vox.shift[0]
+                Y = (np.arange(y0, y1) + vox.lo[1]) * h - vox.shift[1]
+                for q in avoid[np.abs(avoid[:, 2] - zw) < P.radius]:
+                    fresh = fresh & ((X[:, None] - q[0]) ** 2 + (Y[None, :] - q[1]) ** 2 > P.radius ** 2 - (q[2] - zw) ** 2)
+            if need > 0 and fresh.any():                    # keep min_spacing to the points of the layers just below too
+                ms = P.min_spacing / h
+                II, JJ = np.arange(x0, x1)[:, None], np.arange(y0, y1)[None, :]
+                for (pi, pj, pk, _) in reversed(pts):
+                    if zz - pk >= ms:
+                        break
+                    fresh = fresh & ((II - pi) ** 2 + (JJ - pj) ** 2 > ms * ms - (zz - pk) ** 2)
             while need > 0 and fresh.any():
                 cand = np.where(fresh, w, -BIG)
                 c = np.array(np.unravel_index(np.argmax(cand), cand.shape))
@@ -517,7 +541,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
     n = len(pos)
     if n == 0:
         zero = dict(n_contacts=0, n_trunks=0, n_pillars=0, n_unrouted=0, n_left_out=0, n_left_out_visible=0,
-                    n_left_out_narrow=0, n_landed=0, n_pins=0, n_enclosed=0, n_bent=0, n_path=0, n_braces=0, n_tip_fallback=0,
+                    n_left_out_narrow=0, n_left_out_hole=0, n_landed=0, n_pins=0, n_enclosed=0, n_bent=0, n_path=0, n_braces=0, n_tip_fallback=0,
                     volume_mm3={}, volume_total_cm3=0.0, trunk_heights=[], trunk_d=[], tips_per_trunk=[], path_d=[])
         return dict(prims=[], kinds=[], heads=pos, assign=np.zeros(0, int), trunks=[], stats=zero, landed={})
     down = np.array([0, 0, -1.0])
@@ -714,7 +738,10 @@ def build_structure(V, F, contacts, P=Params, log=print):
         if res is None:
             continue
         end, dirv, ex, on_plate = res
-        if ex > P.land_exposure_max and contacts[j]['kind'] != 'island':
+        if not on_plate and contacts[j]['kind'] != 'island' and openness(col, heads[j], reach=P.land_open_reach) < P.land_open_min:
+            assign[j] = -8                          # deep in a hole: the strut could not be cut out again
+            landed[j] = (end, dirv, ex, on_plate, False)
+        elif ex > P.land_exposure_max and contacts[j]['kind'] != 'island':
             assign[j] = -6                          # the only landing spots are in plain sight: leave it out
             landed[j] = (end, dirv, ex, on_plate, False)
         else:
@@ -733,7 +760,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
         vol[key] += (L * 2 * r0 * r1) if key == 'raft' else math.pi * L / 3 * (r0 * r0 + r0 * r1 + r1 * r1)
 
     for j in range(n):
-        if assign[j] in (-3, -6, -7):
+        if assign[j] in (-3, -6, -7, -8):
             continue                                # no structure reaches this point: do not leave a loose tip
         if j in pins:
             mid = (pos[j] + pins[j]) / 2
@@ -755,27 +782,27 @@ def build_structure(V, F, contacts, P=Params, log=print):
             add((x, y, z), q, b / 2, b / 2, 'branches')
         add((x, y, P.pad_h), (x, y, P.pad_h + fh), df / 2, dt / 2, 'trunks')
         add((x, y, P.pad_h + fh), (x, y, H + 0.3), dt / 2, min(dt, P.trunk_top_d) / 2, 'trunks')
-        add((x, y, 0), (x, y, P.pad_h), df / 2 + 1.0, df / 2 + 1.0, 'pads')
+        add((x, y, 0), (x, y, P.pad_h), df / 2 + 1.0 - P.pad_lip, df / 2 + 1.0, 'pads')
         feet.append((x, y))
         trunks.append(dict(xy=C[ci], height=H, tips=len(js), d=dt))
     for j in np.flatnonzero(assign == -2):
         x, y, z = heads[j]
         add((x, y, P.pad_h), (x, y, z), thick[j] / 2, thick[j] / 2, 'pillars')
-        add((x, y, 0), (x, y, P.pad_h), thick[j] / 2 + 1.2, thick[j] / 2 + 1.2, 'pads')
+        add((x, y, 0), (x, y, P.pad_h), thick[j] / 2 + 1.2 - P.pad_lip, thick[j] / 2 + 1.2, 'pads')
         feet.append((x, y))
     for j, (path, d) in routes.items():
         for p0, p1 in zip(path[:-1], path[1:]):
             add(p1, p0, d / 2, d / 2, 'routes')
         end = path[-1]
         if end[2] <= P.pad_h + 1.5:                 # the path went all the way to the plate
-            add((end[0], end[1], 0), (end[0], end[1], P.pad_h), d / 2 + 2.0, d / 2 + 2.0, 'pads')
+            add((end[0], end[1], 0), (end[0], end[1], P.pad_h), d / 2 + 2.0 - P.pad_lip, d / 2 + 2.0, 'pads')
             feet.append((end[0], end[1]))
     for j, (end, dirv, ex, on_plate, used) in landed.items():
         if not used:
             continue
         if on_plate:
             add(heads[j], end, P.land_d / 2, P.land_d / 2, 'landed')
-            add((end[0], end[1], 0), (end[0], end[1], P.pad_h), P.land_d / 2 + 1.5, P.land_d / 2 + 1.5, 'pads')
+            add((end[0], end[1], 0), (end[0], end[1], P.pad_h), P.land_d / 2 + 1.5 - P.pad_lip, P.land_d / 2 + 1.5, 'pads')
             feet.append((end[0], end[1]))
         else:
             L = np.linalg.norm(end - heads[j])
@@ -806,24 +833,32 @@ def build_structure(V, F, contacts, P=Params, log=print):
                     add(p0, p1, P.brace_d / 2, P.brace_d / 2, 'braces')
                     n_braces += 1
                 z, flip = z + P.brace_step, not flip
-    # --- flat bars on the plate tie all feet together (minimum spanning tree)
+    # --- flat bars on the plate tie all feet into one net, so the whole base comes off the plate in one piece
     if len(feet) > 1:
         Fp = np.array(feet)
+        links = set()
         intree = np.zeros(len(Fp), bool)
         intree[0] = True
         best = np.linalg.norm(Fp - Fp[0], axis=1)
         src = np.zeros(len(Fp), int)
-        for _ in range(len(Fp) - 1):
+        for _ in range(len(Fp) - 1):                # minimum spanning tree: nothing is left loose
             k = int(np.argmin(np.where(intree, np.inf, best)))
-            add((Fp[src[k]][0], Fp[src[k]][1], 0), (Fp[k][0], Fp[k][1], 0), P.raft_w / 2, P.pad_h, 'raft')
+            links.add((min(int(src[k]), k), max(int(src[k]), k)))
             intree[k] = True
             dk = np.linalg.norm(Fp - Fp[k], axis=1)
             upd = dk < best
             best[upd] = dk[upd]
             src[upd] = k
+        for i in range(len(Fp)):                    # plus the nearest neighbours: a net instead of a chain
+            dd = np.linalg.norm(Fp - Fp[i], axis=1)
+            for j in np.argsort(dd)[1:1 + P.raft_links]:
+                if dd[j] > 0.5:
+                    links.add((min(i, int(j)), max(i, int(j))))
+        for i, j in sorted(links):
+            add((Fp[i][0], Fp[i][1], 0), (Fp[j][0], Fp[j][1], 0), P.raft_w / 2, P.pad_h, 'raft')
     stats = dict(n_contacts=n, n_trunks=len(trunks), n_pillars=int((assign == -2).sum()),
-                 n_unrouted=int((assign == -3).sum()), n_left_out=int(((assign == -6) | (assign == -7)).sum()),
-                 n_left_out_visible=int((assign == -6).sum()), n_left_out_narrow=int((assign == -7).sum()),
+                 n_unrouted=int((assign == -3).sum()), n_left_out=int(((assign == -6) | (assign == -7) | (assign == -8)).sum()),
+                 n_left_out_visible=int((assign == -6).sum()), n_left_out_narrow=int((assign == -7).sum()), n_left_out_hole=int((assign == -8).sum()),
                  n_landed=int((assign == -5).sum()), n_pins=len(pins),
                  n_enclosed=int(enclosed.sum()), n_bent=len(bend), n_path=len(routes), n_braces=n_braces,
                  n_tip_fallback=int(bad.sum()),
@@ -932,7 +967,7 @@ BOX_F = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 
                   [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
 
 
-def prims_to_mesh(prims, kinds=None, seg=10):
+def prims_to_mesh(prims, kinds=None, seg=10, lip=Params.pad_lip):
     """Closed frusta (boxes for 'raft') for every primitive, concatenated; shells overlap and slicers union them."""
     ang = np.linspace(0, 2 * math.pi, seg, endpoint=False)
     Vs, Fs, off = [], [], 0
@@ -943,10 +978,12 @@ def prims_to_mesh(prims, kinds=None, seg=10):
             continue
         ax = ax / L
         if kinds is not None and kinds[pi] == 'raft':
-            side = np.array([-ax[1], ax[0], 0.0]) * r0
+            side = np.array([-ax[1], ax[0], 0.0])
             up = np.array([0, 0, r1])
-            base = np.array([p0 - side, p1 - side, p1 + side, p0 + side])
-            Vs.append(np.concatenate([base, base + up]))
+            wb, wt = side * max(r0 - lip, 0.3), side * r0      # narrower at the plate
+            base = np.array([p0 - wb, p1 - wb, p1 + wb, p0 + wb])
+            top = np.array([p0 - wt, p1 - wt, p1 + wt, p0 + wt]) + up
+            Vs.append(np.concatenate([base, top]))
             Fs.append(BOX_F + off)
             off += 8
             continue
@@ -977,18 +1014,126 @@ def force_deficit(contacts, info, P=Params):
     solid = np.flatnonzero(A > 0)
     if not len(solid) or zs[solid[0]] <= P.plate_tol:
         return 0
-    cz = np.sort(np.array([c['pos'][2] for c in contacts]))
+    cz = np.sort(np.array([c['pos'][2] for c in contacts], float))
     have = np.searchsorted(cz, zs + info['h'], side='right')
     return int(max(0, np.max(np.ceil(A / P.area_per_point) - have)))
 
 
-def generate(V, F, P=Params, log=print):
-    log('contact points ...')
-    contacts, info = find_contacts(V, F, P, log)
-    info['force_deficit'] = force_deficit(contacts, info, P)
-    log('structure ...')
-    st = build_structure(V, F, contacts, P, log)
+def generate(V, F, P=Params, log=print, avoid=None):
+    """Contact points and structure. avoid: (m,3) positions that points added for the peel force stay away from."""
+    avoid = np.zeros((0, 3)) if avoid is None else np.asarray(avoid, float).reshape(-1, 3)
+    for attempt in range(3):
+        log('contact points ...')
+        contacts, info = find_contacts(V, F, P, log, avoid)
+        log('structure ...')
+        st = build_structure(V, F, contacts, P, log)
+        # a point that was added for the peel force but cannot get a support: place it somewhere else
+        lost = [c['pos'] for c, a in zip(contacts, st['assign']) if c['kind'] == 'force' and a in (-3, -6, -7, -8)]
+        if not lost or attempt == 2:
+            break
+        log('  %d point(s) for the peel force got no support: placing them elsewhere' % len(lost))
+        avoid = np.concatenate([avoid, np.array(lost)])
+    held = [c for c, a in zip(contacts, st['assign']) if a not in (-3, -6, -7, -8)]     # only points that got a support count
+    info['force_deficit'] = force_deficit(held, info, P)
+    # --- independent check of the result: anything still printed in mid-air gets a support of its own
+    #     (features smaller than the analysis voxel can slip through the layer analysis above)
+    left = []
+    for attempt in range(3):
+        SV, SF = prims_to_mesh(st['prims'], st['kinds']) if st['prims'] else (np.zeros((0, 3)), np.zeros((0, 3), np.int32))
+        groups, _ = find_islands(np.concatenate([V, SV]), np.concatenate([F, SF + len(V)]), P.check_voxel, P.plate_tol)
+        left = [g for g in groups if g['volume'] >= P.island_min and g['height'] >= P.island_min_h - 1e-9]
+        if not left or attempt == 2:
+            break
+        log('  check: %d island(s) left in model + supports, adding supports' % len(left))
+        for g in left:
+            contacts.append(dict(pos=g['pos'] - np.array([0, 0, P.check_voxel / 2]), normal=np.array([0, 0, -1.0]), kind='island'))
+        info['n_islands'] += len(left)
+        st = build_structure(V, F, contacts, P, log)
+    info['islands_left'] = [dict(pos=[round(float(x), 2) for x in g['pos']], volume=round(g['volume'], 3),
+                                 height=round(g['height'], 2)) for g in left]
+    held = [c for c, a in zip(contacts, st['assign']) if a not in (-3, -6, -7, -8)]
+    info['force_deficit'] = force_deficit(held, info, P)
     return contacts, info, st
+
+
+def find_islands(V, F, h=0.1, plate_tol=0.3):
+    """What in this mesh (model + supports) would be printed in mid-air?
+
+    The mesh is cut into layers. A piece of a layer is held if it touches held material of the layer below
+    (the first layer is held by the build plate). Everything else is an island: it starts in mid-air and stays
+    unsupported until it grows into held material. This uses none of the logic that places the supports.
+
+    Returns (groups, n_layers). groups: list of dict(pos, volume, height, area0, z0), largest volume first;
+    pos is the middle of the lowest layer of the island.
+    """
+    vox = Vox(V, F, h, shift=(0.37, 0.41, 0.5))
+    nx, ny, nz = vox.shape
+    held_prev = None
+    loose = []                                       # voxel indices (i, j, k) of unsupported material
+    SL = 32
+    for z0 in range(0, nz, SL):
+        sol = vox.slab(z0, min(nz, z0 + SL)) < 0
+        for k in range(sol.shape[2]):
+            L = sol[:, :, k]
+            zz = z0 + k
+            if not L.any():
+                held_prev = np.zeros((nx, ny), bool) if held_prev is not None else None
+                continue
+            zw = (vox.lo[2] + zz) * h - vox.shift[2]
+            if zw <= plate_tol:
+                held = L.copy()                      # on the build plate
+            else:
+                if held_prev is None:
+                    held_prev = np.zeros((nx, ny), bool)
+                xs, ys = np.flatnonzero(L.any(1)), np.flatnonzero(L.any(0))
+                x0, x1, y0, y1 = xs[0], xs[-1] + 1, ys[0], ys[-1] + 1
+                Lc = L[x0:x1, y0:y1]
+                S = Lc & held_prev[x0:x1, y0:y1]
+                n = int(S.sum())
+                while True:                          # spread within the layer
+                    S = _dilate(S) & Lc
+                    m = int(S.sum())
+                    if m == n:
+                        break
+                    n = m
+                held = np.zeros((nx, ny), bool)
+                held[x0:x1, y0:y1] = S
+                U = Lc & ~S
+                if U.any():
+                    ii, jj = np.nonzero(U)
+                    loose.append(np.stack([ii + x0, jj + y0, np.full(len(ii), zz)], 1))
+            held_prev = held
+    if not loose:
+        return [], nz
+    P = np.concatenate(loose)
+    # group voxels that touch (26 neighbours)
+    index = {tuple(p): i for i, p in enumerate(P.tolist())}
+    label = np.full(len(P), -1)
+    nb = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1) if (a, b, c) != (0, 0, 0)]
+    groups = []
+    for s in range(len(P)):
+        if label[s] >= 0:
+            continue
+        g = len(groups)
+        label[s] = g
+        stack, members = [s], []
+        while stack:
+            i = stack.pop()
+            members.append(i)
+            x, y, z = P[i]
+            for a, b, c in nb:
+                j = index.get((x + a, y + b, z + c))
+                if j is not None and label[j] < 0:
+                    label[j] = g
+                    stack.append(j)
+        Q = P[members]
+        low = Q[Q[:, 2] == Q[:, 2].min()]
+        mid = low[np.argmin(((low - low.mean(0)) ** 2).sum(1))]
+        groups.append(dict(pos=vox.world(mid), volume=len(Q) * h ** 3,
+                           height=float((Q[:, 2].max() - Q[:, 2].min() + 1) * h),
+                           area0=len(low) * h * h, z0=float(vox.world(low[0])[2])))
+    groups.sort(key=lambda g: -g['volume'])
+    return groups, nz
 
 
 def outward(V, F):
@@ -1033,7 +1178,7 @@ def write_view(prefix, V, F, contacts, info, st, up=(0, 0, 1), other=None, P=Par
     pos = np.array([c['pos'] for c in contacts]).reshape(-1, 3)
     nor = np.array([c['normal'] for c in contacts]).reshape(-1, 3)
     assign = st['assign']
-    state = {-3: 'unrouted', -5: 'landed', -6: 'left_out', -7: 'left_out'}
+    state = {-3: 'unrouted', -5: 'landed', -6: 'left_out', -7: 'left_out', -8: 'left_out'}
     data = dict(model_cm3=round(mesh_volume(V, F), 1), max_layer_area=round(info['max_layer_area']),
                 bbox=[np.round(V.min(0), 1).tolist(), np.round(V.max(0), 1).tolist()],
                 ours=dict(contacts=contact_rows(V, pos, nor, up, lambda i: dict(
@@ -1052,11 +1197,14 @@ def report(info, st):
     lines = ['contact points      %d  (islands %d, added for the peel force %d)' % (s['n_contacts'], info['n_islands'], info['n_force']),
              'structure           %d trunks, %d single pillars, %d braces' % (s['n_trunks'], s['n_pillars'], s['n_braces']),
              'standing on model   %d' % s['n_landed'],
-             'left out            %d  (gap too narrow %d, only visible landing spots %d)' % (
-                 s['n_left_out'], s['n_left_out_narrow'], s['n_left_out_visible']),
+             'left out            %d  (gap too narrow %d, deep in a hole %d, only visible landing spots %d)' % (
+                 s['n_left_out'], s['n_left_out_narrow'], s['n_left_out_hole'], s['n_left_out_visible']),
              'without a route     %d' % s['n_unrouted'],
              'support volume      %.1f cm3  (%s)' % (s['volume_total_cm3'], ', '.join('%s %.1f' % (k, x / 1000) for k, x in v.items() if x)),
-             'largest layer       %.0f mm2,  points missing for the peel force: %d' % (info['max_layer_area'], info['force_deficit'])]
+             'largest layer       %.0f mm2,  points missing for the peel force: %d' % (info['max_layer_area'], info['force_deficit']),
+             'check of the result %d island(s) left in model + supports' % len(info.get('islands_left', []))]
+    for g in info.get('islands_left', []):
+        lines.append('                    at (%.1f, %.1f, %.1f): %.2f mm3, unsupported over %.1f mm of height' % (*g['pos'], g['volume'], g['height']))
     return '\n'.join(lines)
 
 
@@ -1099,7 +1247,8 @@ def main(argv=None):
     if a.report:
         with open(a.report, 'w') as f:
             json.dump(dict(stats=st['stats'], n_islands=info['n_islands'], n_force=info['n_force'],
-                           max_layer_area=info['max_layer_area'], force_deficit=info['force_deficit']), f, default=float, indent=1)
+                           max_layer_area=info['max_layer_area'], force_deficit=info['force_deficit'],
+                           islands_left=info['islands_left']), f, default=float, indent=1)
     print(report(info, st))
     print('written', a.out + (', ' + a.merged if a.merged else '') + (', %s.glb/.json' % a.view if a.view else ''))
     return 0

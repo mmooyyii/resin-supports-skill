@@ -143,6 +143,7 @@ $PY compare_satellite.py export.stl --view out/compare      # 查看网页里两
 | 文件 | 用途 |
 |---|---|
 | `prepare_model.py` | 把 glb / gltf / stl 缩放、转成实心、摆角度、抬高 |
+| `orient_search.py` | 找打印角度：球面上 1500 个朝上方向，先用近似指标打分（要撑的面积、其中看得见的部分、支撑高度、孤岛、最大层面积），再在最好的几个附近按 4° / 2° / 1° 细调，最后对前 3 名跑完整算法；需要给出站立时的 `--up` 和正面 `--front` |
 | `orient_sweep.py` | 对一组摆放角度（左右转 × 后仰）各跑一遍，列出接触点和体积 |
 | `run_models.py` | 对一批 STL 各输出一行汇总 |
 | `check_islands.py` | 独立检查任意「模型 + 支撑」STL：列出会悬空打印的部分 |

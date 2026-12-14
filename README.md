@@ -161,6 +161,7 @@ $PY compare_satellite.py export.stl --view out/compare      # viewer shows both 
 | file | purpose |
 |---|---|
 | `prepare_model.py` | scale, solidify, orient and lift a glb / gltf / stl |
+| `orient_search.py` | search the print orientation: 1500 up directions scored with quick estimates (supported area, how much of it is visible, support height, islands, largest layer), local steps of 4 / 2 / 1 deg around the best, then the full run on the top 3; needs `--up` and `--front` of the standing model |
 | `orient_sweep.py` | run the algorithm for a grid of orientations (turn × lean) and list contacts / volume |
 | `run_models.py` | one summary line per model for a list of STL files |
 | `check_islands.py` | independent check of any model + supports STL: lists what would be printed in mid-air |

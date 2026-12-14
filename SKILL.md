@@ -49,6 +49,7 @@ left out            3  (gap too narrow 3, deep in a hole 0, only visible landing
 without a route     0
 support volume      9.3 cm3  (...)
 largest layer       913 mm2,  points missing for the peel force: 0
+load check          worst tip pulled with 3.0 x area_per_point at [...], 0 layer(s) over 3.0, 18 point(s) added
 check of the result 0 island(s) left in model + supports
 ```
 
@@ -59,6 +60,9 @@ Report these to the user in plain words, and always point out:
   them (large magenta dots in the viewer) and decide.
 - **check of the result** > 0: parts that would still be printed in mid-air (listed with position
   and size). This must be 0 before printing; `check_islands.py merged.stl` repeats the check on a file.
+- **load check** with layers over the limit: the lever could not be brought down there (usually no
+  downward-facing surface to put a point on, e.g. a leg standing at an angle). Tell the user where, and
+  that the limit 3.0 is chosen against ELEGOO SatelLite, not measured on their printer.
 - **standing on model** > 0: struts that stand on the model itself (cyan dots); they leave a mark
   where they stand, chosen to be well hidden.
 - **without a route** or **points missing for the peel force** > 0: the result is not usable as is.

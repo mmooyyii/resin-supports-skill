@@ -86,6 +86,15 @@ class Params:
     land_open_reach = 8.0   # head is free for this many mm, so that a cutter can reach it (an island is held regardless)
     gap_min = 4.0           # mm, in a gap narrower than this a support could not be cut out again:
                             #     only islands get a pin there, other points are left out and reported
+    peel_factor = 1.0       # peel force per mm2 of layer area, relative to the force behind area_per_point
+                            #     (a tilting vat peels more gently; lower this once it is measured)
+    load_voxel = 0.5        # mm, voxel of the load check
+    load_fix = 1            # 1 = add points where the load check finds a tip pulled with more than load_limit; 0 = only report
+    load_limit = 3.0        # accepted pull on the worst tip, in units of area_per_point of layer area. Not measured: chosen
+                            #     against ELEGOO SatelLite, whose default supports reach 0.8 / 3.5 / 11.1 in the same check
+                            #     on three test models (anna face / hornet / figure); 3.0 keeps us at or below it on two of them
+    load_rounds = 6         # rounds of adding points where a tip would carry more than it can hold
+    load_facing = 0.4       # a point added for the load check sits where the surface normal points down at least this much
     check_voxel = 0.1       # mm, voxel of the independent check of the result (model + supports cut into layers)
     island_min = 0.1        # mm3 and
     island_min_h = 0.3      # mm: an island left in the result gets a support if it is at least this big and stays
@@ -1019,6 +1028,210 @@ def force_deficit(contacts, info, P=Params):
     return int(max(0, np.max(np.ceil(A / P.area_per_point) - have)))
 
 
+# ----------------------------------------------------------- load check
+NO_SUPPORT = (-3, -6, -7, -8)
+
+
+class _UF:
+    """Union-find over runs, with a 'held by the plate' flag and a list of underside voxels per set."""
+
+    def __init__(self):
+        self.p, self.plate, self.under = [], [], []
+
+    def add(self, plate):
+        self.p.append(len(self.p))
+        self.plate.append(plate)
+        self.under.append([])
+        return len(self.p) - 1
+
+    def find(self, a):
+        p = self.p
+        r = a
+        while p[r] != r:
+            r = p[r]
+        while p[a] != r:
+            p[a], a = r, p[a]
+        return r
+
+    def union(self, a, b):
+        a, b = self.find(a), self.find(b)
+        if a == b:
+            return a
+        if len(self.under[a]) < len(self.under[b]):
+            a, b = b, a
+        self.p[b] = a
+        self.plate[a] = self.plate[a] or self.plate[b]
+        self.under[a].extend(self.under[b])
+        self.under[b] = []
+        return a
+
+
+def _tip_share(xy, C, Fz, R):
+    """Peel force Fz pulling at C, shared by tips at xy (n,2) glued to a rigid part.
+
+    Every tip holds the part over a disc of radius R (axial stiffness 1, bending stiffness R^2/4), so tips in a
+    line can still resist a little turning. Returns the pull on every tip, the edge load of the bending included."""
+    n = len(xy)
+    o = xy.mean(0)
+    d = xy - o
+    M = d.T @ d + np.eye(2) * (n * R * R / 4)
+    bc = np.linalg.solve(M, Fz * (C - o))
+    return Fz / n + d @ bc + R * float(np.hypot(*bc))
+
+
+def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print):
+    """Layer by layer: the peel force on the newest layer of every part that hangs on supports, shared by
+    the tips that already hold that part (rigid part, see _tip_share). Where a tip would have to hold more
+    than area_per_point of layer area, and fix is set, a new point is placed on the underside of that part,
+    as close as possible to where the force pulls.
+
+    Every tip is taken to hold the part over a disc of `radius` (the same reach the contact points are placed
+    with). Parts that hang on no tip at this voxel size are skipped (the independent island check covers them).
+
+    Returns dict(u_max, at, layers_over, new) where u = pull on the worst tip / what it can hold."""
+    h = P.load_voxel
+    vox = Vox(V, F, h, shift=(0.37, 0.41, 0.5))
+    nx, ny, nz = vox.shape
+    avoid = np.zeros((0, 3)) if avoid is None else np.asarray(avoid, float).reshape(-1, 3)
+    tips = [np.asarray(c['pos'], float) for c, a in zip(contacts, assign) if a not in NO_SUPPORT]
+    nors = [np.asarray(c['normal'], float) for c, a in zip(contacts, assign) if a not in NO_SUPPORT]
+    tk = {}                                         # layer -> list of tip indices that start there
+    for t, (p, n) in enumerate(zip(tips, nors)):
+        q = p - n * (0.5 * h)
+        ijk = np.rint((q + vox.shift) / h).astype(int) - vox.lo
+        tk.setdefault(int(np.clip(ijk[2], 0, nz - 1)), []).append((t, int(ijk[0]), int(ijk[1]), 0))
+    uf = _UF()
+    tip_run = {}                                    # tip index -> run id
+    tip_xy = {}
+    pending = []
+    new = []
+    u_max, at, over = 0.0, None, 0
+    lab_prev = None
+    capacity = float(P.area_per_point)
+    SL = 32
+    for z0 in range(0, nz, SL):
+        sol = vox.slab(z0, min(nz, z0 + SL)) < 0
+        for kk in range(sol.shape[2]):
+            k = z0 + kk
+            L = sol[:, :, kk]
+            zw = (vox.lo[2] + k) * h - vox.shift[2]
+            if not L.any():
+                lab_prev = None
+                continue
+            # runs along y in every row x
+            pad = np.zeros((nx, ny + 2), np.int8)
+            pad[:, 1:-1] = L
+            dd = np.diff(pad, axis=1)
+            sx, sy = np.nonzero(dd == 1)
+            _, ey = np.nonzero(dd == -1)
+            on_plate = zw <= P.plate_tol
+            ids = np.array([uf.add(on_plate) for _ in range(len(sx))], int)
+            lab = np.full((nx, ny), -1, int)
+            ln = ey - sy
+            lab[np.repeat(sx, ln), np.concatenate([np.arange(a, b) for a, b in zip(sy, ey)])] = np.repeat(ids, ln)
+            # joins: next row in this layer, same cell in the layer below
+            pairs = [np.stack([lab[:-1][(lab[:-1] >= 0) & (lab[1:] >= 0)], lab[1:][(lab[:-1] >= 0) & (lab[1:] >= 0)]], 1)]
+            if lab_prev is not None:
+                m = (lab >= 0) & (lab_prev >= 0)
+                pairs.append(np.stack([lab[m], lab_prev[m]], 1))
+            pr = np.unique(np.concatenate(pairs), axis=0)
+            for a, b in pr:
+                uf.union(int(a), int(b))
+            # underside voxels (nothing below) are where new points can go
+            if not on_plate:
+                below = np.zeros((nx, ny), bool) if lab_prev is None else lab_prev >= 0
+                ui, uj = np.nonzero(L & ~below)
+                for i, j in zip(ui[::2], uj[::2]):
+                    uf.under[uf.find(int(lab[i, j]))].append((int(i), int(j), k))
+            # tips that start here (or a layer or two above, if their voxel was empty)
+            for t, i, j, tries in tk.get(k, []) + pending:
+                run = -1
+                for di, dj in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)):
+                    ii, jj = i + di, j + dj
+                    if 0 <= ii < nx and 0 <= jj < ny and lab[ii, jj] >= 0:
+                        run = int(lab[ii, jj])
+                        break
+                if run >= 0:
+                    tip_run[t] = run
+                    tip_xy[t] = tips[t][:2]
+            pending = [(t, i, j, n + 1) for t, i, j, n in tk.get(k, []) + pending if t not in tip_run and n < 2]
+            # load per part hanging on supports
+            roots = {}
+            xw = (np.arange(nx) + vox.lo[0]) * h - vox.shift[0]
+            yw0 = (vox.lo[1]) * h - vox.shift[1]
+            for rid, x, a, b in zip(ids, sx, sy, ey):
+                rt = uf.find(int(rid))
+                if uf.plate[rt]:
+                    continue
+                e = roots.setdefault(rt, [0.0, 0.0, 0.0])
+                w = (b - a) * h * h
+                e[0] += w
+                e[1] += w * xw[x]
+                e[2] += w * (yw0 + (a + b - 1) / 2 * h)
+            if not roots:
+                lab_prev = lab
+                continue
+            by_root = {}
+            for t, run in tip_run.items():
+                by_root.setdefault(uf.find(run), []).append(t)
+            for rt, (A, sxw, syw) in roots.items():
+                C = np.array([sxw / A, syw / A])
+                for _ in range(6 if fix else 1):
+                    ts = by_root.get(rt, [])
+                    if not ts:
+                        u = 0.0
+                        break
+                    xy = np.array([tip_xy[t] for t in ts])
+                    f = _tip_share(xy, C, A * P.peel_factor, P.radius)
+                    u = float(f.max()) / capacity
+                    worst = xy[int(f.argmax())]
+                    if u <= P.load_limit or not fix:
+                        break
+                    # a new point on the underside of this part, as close as possible to where the force pulls
+                    cand = np.array([c for c in uf.under[rt] if c[2] < k], float).reshape(-1, 3)
+                    if not len(cand):
+                        break
+                    cw = (cand + vox.lo) * h - vox.shift
+                    ok = np.ones(len(cw), bool)
+                    for q in [tip_xy[t] for t in ts]:
+                        ok &= ((cw[:, :2] - q) ** 2).sum(1) > P.radius ** 2
+                    for q in avoid:
+                        ok &= ((cw - q) ** 2).sum(1) > P.radius ** 2
+                    order = np.flatnonzero(ok)[np.argsort(((cw[ok, :2] - C) ** 2).sum(1))]
+                    # among the nearest candidates that face down, take the one that unloads the worst tip most
+                    best = None
+                    for ci in order[:60]:
+                        i, j, kc = cand[ci].astype(int)
+                        b3 = vox.block(i, j, kc)
+                        g = np.array([b3[2, 1, 1] - b3[0, 1, 1], b3[1, 2, 1] - b3[1, 0, 1], b3[1, 1, 2] - b3[1, 1, 0]], float)
+                        gl = np.linalg.norm(g)
+                        if gl < 1e-9 or g[2] / gl > -P.load_facing:
+                            continue
+                        nrm = g / gl
+                        pos = vox.world((i, j, kc)) - float(b3[1, 1, 1]) * nrm
+                        f2 = _tip_share(np.vstack([xy, pos[:2]]), C, A * P.peel_factor, P.radius)
+                        if best is None or f2.max() < best[0]:
+                            best = (float(f2.max()), pos, nrm)
+                    placed = best is not None
+                    if placed:
+                        _, pos, nrm = best
+                        t = len(tips)
+                        tips.append(pos)
+                        nors.append(nrm)
+                        tip_run[t] = rt
+                        tip_xy[t] = pos[:2]
+                        by_root.setdefault(rt, []).append(t)
+                        new.append(dict(pos=pos, normal=nrm, kind='load'))
+                    if not placed:
+                        break
+                if u > P.load_limit:
+                    over += 1
+                if u > u_max:
+                    u_max, at = u, [round(float(worst[0]), 1), round(float(worst[1]), 1), round(float(zw), 1)]
+            lab_prev = lab
+    return dict(u_max=u_max, at=at, layers_over=over, new=new, limit=P.load_limit, fix=int(P.load_fix))
+
+
 def generate(V, F, P=Params, log=print, avoid=None):
     """Contact points and structure. avoid: (m,3) positions that points added for the peel force stay away from."""
     avoid = np.zeros((0, 3)) if avoid is None else np.asarray(avoid, float).reshape(-1, 3)
@@ -1035,6 +1248,22 @@ def generate(V, F, P=Params, log=print, avoid=None):
         avoid = np.concatenate([avoid, np.array(lost)])
     held = [c for c, a in zip(contacts, st['assign']) if a not in (-3, -6, -7, -8)]     # only points that got a support count
     info['force_deficit'] = force_deficit(held, info, P)
+    # --- load check: the peel force pulls where the newest layer is, and a tip far away from it holds more
+    info['n_load'] = 0
+    lost_load = np.zeros((0, 3))
+    for attempt in range(P.load_rounds if P.load_fix else 0):
+        lc = load_check(V, F, contacts, st['assign'], P, np.concatenate([avoid, lost_load]), fix=True, log=log)
+        if not lc['new']:
+            break
+        log('  load check: a tip would hold %.0f%% of what it can, %d point(s) added' % (100 * lc['u_max'], len(lc['new'])))
+        contacts = contacts + lc['new']
+        st = build_structure(V, F, contacts, P, log)
+        lost = [i for i, (c, a) in enumerate(zip(contacts, st['assign'])) if c['kind'] == 'load' and a in NO_SUPPORT]
+        if lost:                                    # no support could be built there: drop them and try elsewhere
+            lost_load = np.concatenate([lost_load, np.array([contacts[i]['pos'] for i in lost])])
+            contacts = [c for i, c in enumerate(contacts) if i not in set(lost)]
+            st = build_structure(V, F, contacts, P, log)
+    info['n_load'] = sum(1 for c in contacts if c['kind'] == 'load')
     # --- independent check of the result: anything still printed in mid-air gets a support of its own
     #     (features smaller than the analysis voxel can slip through the layer analysis above)
     left = []
@@ -1053,6 +1282,7 @@ def generate(V, F, P=Params, log=print, avoid=None):
                                  height=round(g['height'], 2)) for g in left]
     held = [c for c, a in zip(contacts, st['assign']) if a not in (-3, -6, -7, -8)]
     info['force_deficit'] = force_deficit(held, info, P)
+    info['load'] = load_check(V, F, contacts, st['assign'], P, fix=False)
     return contacts, info, st
 
 
@@ -1202,6 +1432,9 @@ def report(info, st):
              'without a route     %d' % s['n_unrouted'],
              'support volume      %.1f cm3  (%s)' % (s['volume_total_cm3'], ', '.join('%s %.1f' % (k, x / 1000) for k, x in v.items() if x)),
              'largest layer       %.0f mm2,  points missing for the peel force: %d' % (info['max_layer_area'], info['force_deficit']),
+             'load check          worst tip pulled with %.1f x area_per_point%s, %d layer(s) over %.1f, %d point(s) added%s' % (
+                 info['load']['u_max'], ' at %s' % info['load']['at'] if info['load']['at'] else '', info['load']['layers_over'],
+                 info['load']['limit'], info.get('n_load', 0), '' if info['load']['fix'] else ' (report only)'),
              'check of the result %d island(s) left in model + supports' % len(info.get('islands_left', []))]
     for g in info.get('islands_left', []):
         lines.append('                    at (%.1f, %.1f, %.1f): %.2f mm3, unsupported over %.1f mm of height' % (*g['pos'], g['volume'], g['height']))

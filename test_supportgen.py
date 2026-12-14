@@ -51,10 +51,10 @@ def islands_independent(V, F, h=0.25):
 
 
 class Result:
-    def __init__(self, V, F, lift):
+    def __init__(self, V, F, lift, P=sg.Params):
         self.V = V - [0, 0, V[:, 2].min() - lift]
         self.F = F
-        self.contacts, self.info, self.st = sg.generate(self.V, self.F, log=lambda *a: None)
+        self.contacts, self.info, self.st = sg.generate(self.V, self.F, P, log=lambda *a: None)
         self.s = self.st['stats']
         self.pos = np.array([c['pos'] for c in self.contacts]).reshape(-1, 3)
         self.kind = np.array([c['kind'] for c in self.contacts])
@@ -308,6 +308,43 @@ def recesses():
     expect(r2.n >= 2, 'recess with a 8 x 6 flat ceiling: expected at least 2 contacts, got %d' % r2.n, bad)
     r2.note = 'dimple: %d contacts; recess: %d (on the model %d, left out %d)' % (r1.n, r2.n, r2.s['n_landed'], r2.s['n_left_out'])
     return r2, bad
+
+
+@test
+def lever():
+    """A plate standing at 60 deg grows away from the points at its lower edge: the load check must see the lever,
+    and with load_fix it must add points on the underside until no tip is overloaded. A flat plate has no lever."""
+    s = _solid((-22, -6, -3), (22, 22, 30))
+    a = math.radians(60)
+    n = np.array([0, -math.sin(a), math.cos(a)])           # normal of the upper face
+    t = np.array([0, math.cos(a), math.sin(a)])            # up the slope
+    s.add(s.box((-20, -40, -40), (20, 40, 40)))
+    s.keep(s.half_space(n, 1.5)).keep(s.half_space(-n, 1.5)).keep(s.half_space(t, 30)).keep(s.half_space(-t, 0))
+    V, F = s.mesh()
+    r0 = Result(V, F, 5, type('P', (sg.Params,), dict(load_fix=0)))
+    bad = ['report: ' + b for b in r0.common()]
+    u0 = r0.info['load']['u_max']
+    expect(u0 > 1.5, 'tilted plate held at its lower edge: expected a lever (load > 1.5), got %.2f' % u0, bad)
+    expect(r0.info['n_load'] == 0, 'report only: no points may be added', bad)
+    Pf = type('P', (sg.Params,), dict(load_fix=1, load_limit=1.0))
+    r1 = Result(V, F, 5, Pf)
+    bad += ['fix: ' + b for b in r1.common()]
+    u1 = r1.info['load']['u_max']
+    # the first millimetre above the lower edge has nothing below it to put a point on, so it can stay a bit over
+    expect(u1 <= 2.0 and u1 < u0 / 4, 'with load_fix: worst tip still at %.2f (was %.2f)' % (u1, u0), bad)
+    under = np.array([c['normal'] for c in r1.contacts if c['kind'] == 'load']).reshape(-1, 3)
+    expect(len(under) > 0, 'with load_fix: expected points added for the load', bad)
+    expect(len(under) == 0 or (under @ -n > 0.8).all(), 'points added for the load must sit on the underside', bad)
+    rd = Result(V, F, 5)
+    expect(rd.info['load']['u_max'] <= sg.Params.load_limit * 1.05, 'default settings: worst tip at %.2f, limit %.1f'
+           % (rd.info['load']['u_max'], sg.Params.load_limit), bad)
+    f = _solid((-12, -12, -2), (12, 12, 4))
+    f.add(f.box((-10, -10, 0), (10, 10, 2)))
+    rf = Result(*f.mesh(), 5)
+    expect(rf.info['load']['u_max'] <= 1.2, 'flat plate: expected no lever (load <= 1.2), got %.2f' % rf.info['load']['u_max'], bad)
+    r1.note = 'tilted plate: load %.2f with %d contacts; limit 1: %.2f with %d contacts (+%d); default: %.2f (+%d); flat plate %.2f' % (
+        u0, r0.n, u1, r1.n, r1.info['n_load'], rd.info['load']['u_max'], rd.info['n_load'], rf.info['load']['u_max'])
+    return r1, bad
 
 
 @test

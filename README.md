@@ -14,9 +14,10 @@ with default settings.**
 
 | | SatelLite | this tool |
 |---|---|---|
-| contact points | 253 | 146 |
-| support volume (with the pads on the plate) | 11.0 cm³ | 6.7 cm³ |
+| contact points | 253 | 159 |
+| support volume (with the pads on the plate) | 11.0 cm³ | 6.9 cm³ |
 | contacts on sideways surfaces | 21 | 0 |
+| pull on the worst tip in the load check below (lower is safer) | 11.1 | 2.9 |
 
 <details><summary>Back view, and more views of this tool's result</summary>
 
@@ -60,7 +61,15 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
    - Inside a closed cavity (hollowed model) supports stay inside and stand on the cavity floor.
    - Pads and the bars between them are 0.8 mm thick and narrower at the plate, so a scraper gets under them
      and the whole base comes off in one piece.
-3. **Check of the result** — model + supports are cut into 0.1 mm layers once more by a separate pass that
+3. **Load check (lever)** — the peel force pulls where the newest layer is. Every part that hangs on supports
+   is treated as rigid and the force is shared by the tips that already hold it; a tip far from where the
+   force pulls gets more (a lever). Where the worst tip would hold more than `load_limit` (3.0) times what
+   `area_per_point` of layer area pulls, a point is added on the underside of that part, at the spot that
+   unloads the worst tip most. A plate standing at 60° held at its lower edge goes from 18.5 to 2.7 with 25
+   more points. The limit is **not measured**: ELEGOO SatelLite's default supports reach 0.8 / 3.5 / 11.1 in the
+   same check on three test models, and 3.0 keeps this tool at or below it on two of them. `--set load_fix=0`
+   only reports.
+4. **Check of the result** — model + supports are cut into 0.1 mm layers once more by a separate pass that
    shares nothing with step 1: whatever would still be printed in mid-air gets a support of its own, and the
    report says how many islands are left (`check_islands.py` runs the same check on any STL).
 

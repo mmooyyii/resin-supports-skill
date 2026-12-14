@@ -95,6 +95,19 @@ class Params:
                             #     on three test models (anna face / hornet / figure); 3.0 keeps us at or below it on two of them
     load_rounds = 6         # rounds of adding points where a tip would carry more than it can hold
     load_facing = 0.4       # a point added for the load check sits where the surface normal points down at least this much
+    ribs = 0                # 1 = where many points sit close together on a downward face, use thin walls with a row of
+                            #     teeth instead of single tips (generate() can limit this to some spots with rib_mask)
+    rib_spacing = 4.0       # mm between neighbouring walls
+    tooth_step = 1.6        # mm between teeth along a wall
+    tooth_len = 1.0         # mm, height of a tooth
+    tooth_d = 0.4           # mm, where a tooth touches the model
+    rib_t = 0.8             # mm, wall thickness
+    rib_h = 2.5             # mm, wall height below the teeth
+    rib_leg_step = 8.0      # mm between the legs that carry a wall
+    rib_leg_d = 1.0         # mm, where a leg leaves the wall
+    rib_min_points = 8      # a group needs at least this many points close together to get walls
+    rib_min_len = 5.0       # mm, shorter walls are not built
+    rib_face = 0.45         # walls only under surfaces whose normal points down at least this much
     check_voxel = 0.1       # mm, voxel of the independent check of the result (model + supports cut into layers)
     island_min = 0.1        # mm3 and
     island_min_h = 0.3      # mm: an island left in the result gets a support if it is at least this big and stays
@@ -776,7 +789,8 @@ def build_structure(V, F, contacts, P=Params, log=print):
             add(pos[j] - tipdir[j] * P.tip_sink, mid, P.tip_d / 2, P.land_d / 2, 'landed')
             add(mid, pins[j] + tipdir[j] * P.tip_sink, P.land_d / 2, P.land_tip_d / 2, 'landed')
             continue
-        add(pos[j] - tipdir[j] * P.tip_sink, heads[j], P.tip_d / 2, P.tip_base_d / 2, 'tips')
+        td = contacts[j].get('tip_d', P.tip_d)
+        add(pos[j] - tipdir[j] * P.tip_sink, heads[j], td / 2, max(P.tip_base_d, td) / 2, 'tips')
     trunks = []
     for ti, t in tinfo.items():
         ci, js, H, dt = t['ci'], t['js'], t['H'], t['d']
@@ -976,7 +990,7 @@ BOX_F = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 
                   [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
 
 
-def prims_to_mesh(prims, kinds=None, seg=10, lip=Params.pad_lip):
+def prims_to_mesh(prims, kinds=None, seg=10, lip=Params.pad_lip, rib_t=Params.rib_t):
     """Closed frusta (boxes for 'raft') for every primitive, concatenated; shells overlap and slicers union them."""
     ang = np.linspace(0, 2 * math.pi, seg, endpoint=False)
     Vs, Fs, off = [], [], 0
@@ -986,6 +1000,16 @@ def prims_to_mesh(prims, kinds=None, seg=10, lip=Params.pad_lip):
         if L < 1e-6:
             continue
         ax = ax / L
+        if kinds is not None and kinds[pi] == 'rib':            # wall panel: bottom edge p0-p1, heights r0, r1
+            hz = np.array([ax[0], ax[1], 0.0])
+            hz /= max(np.linalg.norm(hz), 1e-9)
+            side = np.array([-hz[1], hz[0], 0.0]) * (rib_t / 2)
+            base = np.array([p0 - side, p1 - side, p1 + side, p0 + side])
+            top = base + np.array([[0, 0, r0], [0, 0, r1], [0, 0, r1], [0, 0, r0]])
+            Vs.append(np.concatenate([base, top]))
+            Fs.append(BOX_F + off)
+            off += 8
+            continue
         if kinds is not None and kinds[pi] == 'raft':
             side = np.array([-ax[1], ax[0], 0.0])
             up = np.array([0, 0, r1])
@@ -1093,8 +1117,8 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
     vox = Vox(V, F, h, shift=(0.37, 0.41, 0.5))
     nx, ny, nz = vox.shape
     avoid = np.zeros((0, 3)) if avoid is None else np.asarray(avoid, float).reshape(-1, 3)
-    tips = [np.asarray(c['pos'], float) for c, a in zip(contacts, assign) if a not in NO_SUPPORT]
-    nors = [np.asarray(c['normal'], float) for c, a in zip(contacts, assign) if a not in NO_SUPPORT]
+    tips = [np.asarray(c['pos'], float) for c, a in zip(contacts, assign) if a not in NO_SUPPORT and c['kind'] != 'rib_leg']
+    nors = [np.asarray(c['normal'], float) for c, a in zip(contacts, assign) if a not in NO_SUPPORT and c['kind'] != 'rib_leg']
     tk = {}                                         # layer -> list of tip indices that start there
     for t, (p, n) in enumerate(zip(tips, nors)):
         q = p - n * (0.5 * h)
@@ -1232,38 +1256,196 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
     return dict(u_max=u_max, at=at, layers_over=over, new=new, limit=P.load_limit, fix=int(P.load_fix))
 
 
-def generate(V, F, P=Params, log=print, avoid=None):
-    """Contact points and structure. avoid: (m,3) positions that points added for the peel force stay away from."""
+# ----------------------------------------------------------- walls
+def plan_ribs(V, F, contacts, P=Params, mask=None, log=print):
+    """Thin walls with a row of teeth along groups of points that sit close together on a downward face.
+
+    A group (points within 2 x radius of each other, at least rib_min_points) gets parallel walls, rib_spacing
+    apart, running along the way the face slopes down (along its longest extent if it is flat). Along every wall
+    a tooth every tooth_step touches the lowest model surface above it, where that surface faces down, lies
+    within radius of a point of the group and mask(pos, normal) allows it. Points of the group that a tooth now
+    holds are no longer needed.
+
+    Returns (walls, covered): walls = list of dict(top (n,3) tooth points, nor (n,3), bottom (n,3)), covered =
+    set of contact indices."""
+    if not contacts:
+        return [], set()
+    col = Collision(V, F, 0.25)
+    low = col.free_height(0.0)                      # lowest model surface above every column
+    pos = np.array([c['pos'] for c in contacts]).reshape(-1, 3)
+    nor = np.array([c['normal'] for c in contacts]).reshape(-1, 3)
+    ok = np.array([c['kind'] not in ('tooth', 'rib_leg') for c in contacts]) & (nor[:, 2] <= -P.rib_face)
+    if mask is not None and ok.any():
+        ok[ok] = np.asarray(mask(pos[ok], nor[ok]), bool)
+    idx = np.flatnonzero(ok)
+    lab = -np.ones(len(pos), int)
+    groups = []
+    for s0 in idx:
+        if lab[s0] >= 0:
+            continue
+        lab[s0] = len(groups)
+        stack, mem = [s0], []
+        while stack:
+            a = stack.pop()
+            mem.append(a)
+            d = np.linalg.norm(pos[idx] - pos[a], axis=1)
+            for b in idx[(d <= 2 * P.radius) & (lab[idx] < 0)]:
+                lab[b] = lab[s0]
+                stack.append(b)
+        groups.append(np.array(mem))
+    walls = []
+    covered = set()
+    need = P.pad_h + 2.0 + P.tooth_len + P.rib_h    # room below a tooth for the wall and a leg
+    for g in groups:
+        if len(g) < P.rib_min_points:
+            continue
+        Q, N = pos[g], nor[g]
+        hz = N[:, :2].sum(0)
+        if np.linalg.norm(hz) > 0.3 * len(g):
+            dvec = hz / np.linalg.norm(hz)          # the way the face slopes down
+        else:
+            w, ev = np.linalg.eigh(np.cov((Q[:, :2] - Q[:, :2].mean(0)).T))
+            dvec = ev[:, -1]                        # flat: along the longest extent
+        evec = np.array([-dvec[1], dvec[0]])
+        u, v = Q[:, :2] @ dvec, Q[:, :2] @ evec
+        span = v.max() - v.min()
+        n_w = int(span // P.rib_spacing) + 1
+        v0 = v.min() + (span - (n_w - 1) * P.rib_spacing) / 2
+        us = np.arange(u.min() - P.radius, u.max() + P.radius + 1e-6, P.tooth_step)
+        for k in range(n_w):
+            vk = v0 + k * P.rib_spacing
+            xy = us[:, None] * dvec + vk * evec
+            zf = col.col(low, xy)
+            p = np.c_[xy, zf]
+            good = (zf < 1e8) & (zf >= need)
+            near = np.zeros(len(p), bool)
+            if good.any():
+                near[good] = (np.linalg.norm(p[good][:, None, :] - Q[None], axis=2) <= P.radius).any(1)
+            good &= near
+            nn = np.zeros((len(p), 3))
+            for i in np.flatnonzero(good):
+                nn[i] = surface_normal(col, p[i])
+            good &= nn[:, 2] <= -P.rib_face
+            if mask is not None and good.any():
+                good[good] = np.asarray(mask(p[good], nn[good]), bool)
+            # the top edge stays tooth_len away from the surface measured along its normal (more height on slopes)
+            zt = zf - P.tooth_len / np.maximum(-nn[:, 2], 0.4)
+            seg_ok = np.zeros(len(p), bool)
+            clr = P.rib_t / 2 + 0.25
+            for i in range(len(p) - 1):
+                if not (good[i] and good[i + 1]) or abs(zf[i + 1] - zf[i]) > 3 * P.tooth_step:
+                    continue
+                f = np.linspace(0, 1, 5)[:, None]
+                top = np.c_[xy[i] + (xy[i + 1] - xy[i]) * f, zt[i] + (zt[i + 1] - zt[i]) * f[:, 0]]
+                edge = np.concatenate([top, top - [0, 0, P.rib_h / 2], top - [0, 0, P.rib_h]])
+                if (col.sdf(edge) < clr).any():     # the wall would run into the model
+                    continue
+                seg_ok[i] = True
+            i = 0
+            while i < len(p) - 1:
+                if not seg_ok[i]:
+                    i += 1
+                    continue
+                j = i
+                while j < len(p) - 1 and seg_ok[j]:
+                    j += 1
+                run = np.arange(i, j + 1)           # samples i..j, segments i..j-1
+                if (len(run) - 1) * P.tooth_step >= P.rib_min_len:
+                    top = p[run]
+                    walls.append(dict(top=top, nor=nn[run], bottom=np.c_[xy[run], zt[run] - P.rib_h]))
+                i = j
+    if not walls:
+        return [], set()
+    T = np.concatenate([w['top'] for w in walls])
+    for gi in idx:
+        d = np.linalg.norm(T - pos[gi], axis=1).min()
+        if d <= (1.0 if contacts[gi]['kind'] == 'island' else P.radius):
+            covered.add(int(gi))
+    return walls, covered
+
+
+def _build(V, F, points, P, log, rib_mask=None):
+    """Structure for the contact points; with P.ribs, groups of points become walls with teeth.
+
+    Returns (contacts, st): contacts = the points that still have their own tip, the legs of the walls
+    (kind 'rib_leg') and the teeth (kind 'tooth'); st['assign'] lines up with it (-10 = tooth on a wall)."""
+    walls, covered = plan_ribs(V, F, points, P, rib_mask, log) if P.ribs else ([], set())
+    for attempt in range(2):
+        legs = []
+        for wi, w in enumerate(walls):
+            n = len(w['top'])
+            step = max(1, int(round(P.rib_leg_step / P.tooth_step)))
+            for i in sorted(set(list(range(0, n, step)) + [n - 1])):
+                legs.append(dict(pos=w['bottom'][i], normal=np.array([0, 0, -1.0]), kind='rib_leg', tip_d=P.rib_leg_d, wall=wi))
+        sc = [c for i, c in enumerate(points) if i not in covered] + legs
+        st = build_structure(V, F, sc, P, log)
+        nl = len(sc) - len(legs)
+        held = {}
+        for c, a in zip(legs, st['assign'][nl:]):
+            held.setdefault(c['wall'], []).append(a not in NO_SUPPORT)
+        bad = [wi for wi in range(len(walls)) if not any(held.get(wi, [False]))]
+        if not bad or attempt == 1:
+            break
+        log('  %d wall(s) could not be carried down, using single tips there' % len(bad))
+        walls = [w for wi, w in enumerate(walls) if wi not in bad]
+        T = np.concatenate([w['top'] for w in walls]) if walls else np.zeros((0, 3))
+        covered = set(i for i in covered if len(T) and np.linalg.norm(T - points[i]['pos'], axis=1).min()
+                      <= (1.0 if points[i]['kind'] == 'island' else P.radius))
+    teeth = []
+    for w in walls:
+        for i in range(len(w['top']) - 1):
+            st['prims'].append((w['bottom'][i], w['bottom'][i + 1], P.rib_h, P.rib_h))
+            st['kinds'].append('rib')
+        for t, nrm, b in zip(w['top'], w['nor'], w['bottom']):
+            st['prims'].append((b + [0, 0, P.rib_h - 0.2], t + [0, 0, P.tip_sink], P.rib_t / 2, P.tooth_d / 2))
+            st['kinds'].append('teeth')
+            teeth.append(dict(pos=t, normal=nrm, kind='tooth'))
+    vol = st['stats'].setdefault('volume_mm3', {})
+    vol['walls'] = float(sum(np.linalg.norm(w['bottom'][1:] - w['bottom'][:-1], axis=1).sum() for w in walls) * P.rib_h * P.rib_t)
+    vol['walls'] += len(teeth) * math.pi * P.tooth_len / 3 * ((P.rib_t / 2) ** 2 + P.rib_t * P.tooth_d / 4 + (P.tooth_d / 2) ** 2)
+    st['stats']['volume_total_cm3'] = round(sum(vol.values()) / 1000, 2)
+    st['stats']['n_walls'] = len(walls)
+    st['stats']['n_teeth'] = len(teeth)
+    st['stats']['n_replaced'] = len(covered)
+    st['stats']['n_contacts'] = len(sc) - len(legs) + len(teeth)
+    st['assign'] = np.concatenate([np.asarray(st['assign'], int), np.full(len(teeth), -10, int)])
+    return sc + teeth, st
+
+
+def generate(V, F, P=Params, log=print, avoid=None, rib_mask=None):
+    """Contact points and structure.
+
+    avoid: (m,3) positions that points added for the peel force stay away from.
+    rib_mask: with P.ribs, function (pos (n,3), normal (n,3)) -> bool where walls with teeth are allowed.
+    Returns (contacts, info, st); contacts also holds the legs of the walls (kind 'rib_leg') and their teeth."""
     avoid = np.zeros((0, 3)) if avoid is None else np.asarray(avoid, float).reshape(-1, 3)
     for attempt in range(3):
         log('contact points ...')
-        contacts, info = find_contacts(V, F, P, log, avoid)
+        points, info = find_contacts(V, F, P, log, avoid)
         log('structure ...')
-        st = build_structure(V, F, contacts, P, log)
+        contacts, st = _build(V, F, points, P, log, rib_mask)
         # a point that was added for the peel force but cannot get a support: place it somewhere else
-        lost = [c['pos'] for c, a in zip(contacts, st['assign']) if c['kind'] == 'force' and a in (-3, -6, -7, -8)]
+        lost = [c['pos'] for c, a in zip(contacts, st['assign']) if c['kind'] == 'force' and a in NO_SUPPORT]
         if not lost or attempt == 2:
             break
         log('  %d point(s) for the peel force got no support: placing them elsewhere' % len(lost))
         avoid = np.concatenate([avoid, np.array(lost)])
-    held = [c for c, a in zip(contacts, st['assign']) if a not in (-3, -6, -7, -8)]     # only points that got a support count
-    info['force_deficit'] = force_deficit(held, info, P)
     # --- load check: the peel force pulls where the newest layer is, and a tip far away from it holds more
-    info['n_load'] = 0
     lost_load = np.zeros((0, 3))
     for attempt in range(P.load_rounds if P.load_fix else 0):
         lc = load_check(V, F, contacts, st['assign'], P, np.concatenate([avoid, lost_load]), fix=True, log=log)
         if not lc['new']:
             break
         log('  load check: a tip would hold %.0f%% of what it can, %d point(s) added' % (100 * lc['u_max'], len(lc['new'])))
-        contacts = contacts + lc['new']
-        st = build_structure(V, F, contacts, P, log)
-        lost = [i for i, (c, a) in enumerate(zip(contacts, st['assign'])) if c['kind'] == 'load' and a in NO_SUPPORT]
+        points = points + lc['new']
+        contacts, st = _build(V, F, points, P, log, rib_mask)
+        lost = [c['pos'] for c, a in zip(contacts, st['assign']) if c['kind'] == 'load' and a in NO_SUPPORT]
         if lost:                                    # no support could be built there: drop them and try elsewhere
-            lost_load = np.concatenate([lost_load, np.array([contacts[i]['pos'] for i in lost])])
-            contacts = [c for i, c in enumerate(contacts) if i not in set(lost)]
-            st = build_structure(V, F, contacts, P, log)
-    info['n_load'] = sum(1 for c in contacts if c['kind'] == 'load')
+            lost_load = np.concatenate([lost_load, np.array(lost)])
+            L = np.array(lost)
+            points = [c for c in points if c['kind'] != 'load' or np.linalg.norm(L - c['pos'], axis=1).min() > 1e-6]
+            contacts, st = _build(V, F, points, P, log, rib_mask)
+    info['n_load'] = sum(1 for c in points if c['kind'] == 'load')
     # --- independent check of the result: anything still printed in mid-air gets a support of its own
     #     (features smaller than the analysis voxel can slip through the layer analysis above)
     left = []
@@ -1275,12 +1457,12 @@ def generate(V, F, P=Params, log=print, avoid=None):
             break
         log('  check: %d island(s) left in model + supports, adding supports' % len(left))
         for g in left:
-            contacts.append(dict(pos=g['pos'] - np.array([0, 0, P.check_voxel / 2]), normal=np.array([0, 0, -1.0]), kind='island'))
+            points.append(dict(pos=g['pos'] - np.array([0, 0, P.check_voxel / 2]), normal=np.array([0, 0, -1.0]), kind='island'))
         info['n_islands'] += len(left)
-        st = build_structure(V, F, contacts, P, log)
+        contacts, st = _build(V, F, points, P, log, rib_mask)
     info['islands_left'] = [dict(pos=[round(float(x), 2) for x in g['pos']], volume=round(g['volume'], 3),
                                  height=round(g['height'], 2)) for g in left]
-    held = [c for c, a in zip(contacts, st['assign']) if a not in (-3, -6, -7, -8)]
+    held = [c for c, a in zip(contacts, st['assign']) if a not in NO_SUPPORT and c['kind'] != 'rib_leg']
     info['force_deficit'] = force_deficit(held, info, P)
     info['load'] = load_check(V, F, contacts, st['assign'], P, fix=False)
     return contacts, info, st
@@ -1405,9 +1587,11 @@ def write_view(prefix, V, F, contacts, info, st, up=(0, 0, 1), other=None, P=Par
     if other is not None:
         meshes.append(('other', other['V'], other['F']))
     write_glb(prefix + '.glb', meshes)
+    keep = [i for i, c in enumerate(contacts) if c['kind'] != 'rib_leg']       # legs carry walls, they do not touch the model
+    contacts = [contacts[i] for i in keep]
     pos = np.array([c['pos'] for c in contacts]).reshape(-1, 3)
     nor = np.array([c['normal'] for c in contacts]).reshape(-1, 3)
-    assign = st['assign']
+    assign = np.asarray(st['assign'])[keep]
     state = {-3: 'unrouted', -5: 'landed', -6: 'left_out', -7: 'left_out', -8: 'left_out'}
     data = dict(model_cm3=round(mesh_volume(V, F), 1), max_layer_area=round(info['max_layer_area']),
                 bbox=[np.round(V.min(0), 1).tolist(), np.round(V.max(0), 1).tolist()],
@@ -1425,7 +1609,8 @@ def report(info, st):
     s = st['stats']
     v = s['volume_mm3']
     lines = ['contact points      %d  (islands %d, added for the peel force %d)' % (s['n_contacts'], info['n_islands'], info['n_force']),
-             'structure           %d trunks, %d single pillars, %d braces' % (s['n_trunks'], s['n_pillars'], s['n_braces']),
+             'structure           %d trunks, %d single pillars, %d braces' % (s['n_trunks'], s['n_pillars'], s['n_braces'])
+             + (', %d walls with %d teeth (instead of %d single points)' % (s['n_walls'], s['n_teeth'], s['n_replaced']) if s.get('n_walls') else ''),
              'standing on model   %d' % s['n_landed'],
              'left out            %d  (gap too narrow %d, deep in a hole %d, only visible landing spots %d)' % (
                  s['n_left_out'], s['n_left_out_narrow'], s['n_left_out_hole'], s['n_left_out_visible']),

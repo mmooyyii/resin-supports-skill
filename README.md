@@ -61,6 +61,10 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
    - Inside a closed cavity (hollowed model) supports stay inside and stand on the cavity floor.
    - Pads and the bars between them are 0.8 mm thick and narrower at the plate, so a scraper gets under them
      and the whole base comes off in one piece.
+   - Optional (`--set ribs=1`): where many points sit close together on a downward face, thin walls
+     (0.8 mm) with a row of teeth every 1.6 mm replace the single tips; a wall is carried by a leg every 8 mm.
+     A wall holds along a line, which helps against the lever below, and it comes off in one piece. Meant for
+     faces nobody sees (the bottom of a base); `generate(..., rib_mask=...)` limits it to such spots.
 3. **Load check (lever)** — the peel force pulls where the newest layer is. Every part that hangs on supports
    is treated as rigid and the force is shared by the tips that already hold it; a tip far from where the
    force pulls gets more (a lever). Where the worst tip would hold more than `load_limit` (3.0) times what

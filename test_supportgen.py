@@ -56,9 +56,10 @@ class Result:
         self.F = F
         self.contacts, self.info, self.st = sg.generate(self.V, self.F, P, log=lambda *a: None)
         self.s = self.st['stats']
-        self.pos = np.array([c['pos'] for c in self.contacts]).reshape(-1, 3)
-        self.kind = np.array([c['kind'] for c in self.contacts])
-        self.n = len(self.contacts)
+        touch = [c for c in self.contacts if c['kind'] != 'rib_leg']     # legs carry walls, they do not touch the model
+        self.pos = np.array([c['pos'] for c in touch]).reshape(-1, 3)
+        self.kind = np.array([c['kind'] for c in touch])
+        self.n = len(self.pos)
 
     def common(self):
         """Things that must hold for every model. Returns a list of problems."""
@@ -345,6 +346,34 @@ def lever():
     r1.note = 'tilted plate: load %.2f with %d contacts; limit 1: %.2f with %d contacts (+%d); default: %.2f (+%d); flat plate %.2f' % (
         u0, r0.n, u1, r1.n, r1.info['n_load'], rd.info['load']['u_max'], rd.info['n_load'], rf.info['load']['u_max'])
     return r1, bad
+
+
+@test
+def walls():
+    """With ribs on, a lifted flat plate gets walls with teeth instead of single tips: teeth on the surface,
+    walls clear of the model, nothing left in mid-air, every layer still held."""
+    s = _solid((-17, -12, -2), (17, 12, 4))
+    s.add(s.box((-15, -10, 0), (15, 10, 2)))
+    V, F = s.mesh()
+    Pw = type('P', (sg.Params,), dict(ribs=1))
+    r = Result(V, F, 8, Pw)
+    bad = r.common()
+    st = r.s
+    expect(st.get('n_walls', 0) >= 3, 'expected walls under a 30 x 20 plate, got %d' % st.get('n_walls', 0), bad)
+    col = sg.Collision(r.V, r.F, 0.1)
+    T = np.array([c['pos'] for c in r.contacts if c['kind'] == 'tooth']).reshape(-1, 3)
+    expect(len(T) and np.abs(col.sdf(T)).max() <= 0.3, 'a tooth is off the surface', bad)
+    worst = 9.0
+    for (p0, p1, r0, r1), k in zip(r.st['prims'], r.st['kinds']):
+        if k == 'rib':
+            for f in np.linspace(0, 1, 5):
+                for h in np.linspace(0, r0, 4):
+                    worst = min(worst, float(col.sdf((p0 + (p1 - p0) * f + [0, 0, h])[None])[0]))
+    expect(worst >= Pw.rib_t / 2 + 0.1, 'a wall comes within %.2f mm of the model' % worst, bad)
+    expect(not r.info['islands_left'], 'islands left: %s' % r.info['islands_left'], bad)
+    r.note = '%d walls, %d teeth instead of %d single points; walls at least %.2f mm from the model' % (
+        st['n_walls'], st['n_teeth'], st['n_replaced'], worst)
+    return r, bad
 
 
 @test

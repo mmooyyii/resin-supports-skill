@@ -1,0 +1,16 @@
+[package]
+name = "sgnative"
+version = "0.1.0"
+edition = "2021"
+description = "Hot loops of supportgen.py in Rust (optional; supportgen falls back to numpy without it)"
+license = "MIT"
+
+[lib]
+name = "sgnative"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.29", features = ["extension-module"] }
+
+[profile.release]
+opt-level = 3

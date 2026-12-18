@@ -7,3 +7,7 @@ examples/_download/
 examples/*.glb
 examples/*.json
 supports.stl
+native/target/
+sgnative*.so
+sgnative*.pyd
+examples/orient-runs*/

@@ -118,19 +118,39 @@ class Coarse:
         return out
 
 
+def fits_plate(Vc, d, P=sg.Params, lift=5.0):
+    """Does the model, with d up, lifted by `lift` and turned to its best footprint, fit the build volume?"""
+    W = Vc @ rot_to_z(d).T
+    if W[:, 2].max() - W[:, 2].min() + lift > P.plate_z:
+        return False
+    W = W @ flat_on_plate(W).T
+    ext = np.sort(W[:, :2].max(0) - W[:, :2].min(0)) + 10.0      # room for the pads around the model
+    return bool(ext[1] <= max(P.plate_x, P.plate_y) and ext[0] <= min(P.plate_x, P.plate_y))
+
+
 def combine(sc, med, w):
     return sum(w[k] * sc[k] / max(med[k], 1e-9) for k in w)
 
 
-def search(V, F, vis_fn=None, w=WEIGHTS, n_dirs=1500, top=3, P=sg.Params, log=print, coarse_h=0.6):
+def search(V, F, vis_fn=None, w=WEIGHTS, n_dirs=1500, top=3, P=sg.Params, log=print, coarse_h=None):
     """Returns (candidates, coarse): candidates = list of dict(d, score, est) best first, after the local steps."""
     t0 = time.time()
+    if coarse_h is None:                            # about 60000 coarse faces, whatever the size of the model
+        T = V[F]
+        area = np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1).sum() / 2
+        coarse_h = max(0.6, math.sqrt(area / 60000))
     C = Coarse(V, F, coarse_h)
     vis = np.ones(len(C.F)) if vis_fn is None else np.clip(np.asarray(vis_fn(C.cen, C.nor), float), 0, 1)
     D = fib_sphere(n_dirs)
     sc = C.scores(D, vis, P)
     med = {k: np.median(v[v > 0]) if (v > 0).any() else 1.0 for k, v in sc.items()}
     cost = combine(sc, med, w)
+    fits = np.array([fits_plate(C.V, d, P) for d in D])
+    cost = np.where(fits, cost, np.inf)             # does not fit the printer
+    if not fits.any():
+        raise ValueError('the model does not fit the build volume in any orientation')
+    lay_cap = P.layer_cap * sc['layer'][fits].min()  # much larger layers than needed: high peel force on every layer
+    cost = np.where(sc['layer'] <= lay_cap, cost, np.inf)
     log('  coarse: %d directions scored in %.1fs (%d faces)' % (len(D), time.time() - t0, len(C.F)))
     order = np.argsort(cost)
     starts = []
@@ -154,6 +174,8 @@ def search(V, F, vis_fn=None, w=WEIGHTS, n_dirs=1500, top=3, P=sg.Params, log=pr
                                   for t in np.linspace(0, 2 * math.pi, 8, endpoint=False)])
                 ts = C.scores(tries, vis, P)
                 tc = combine(ts, med, w)
+                tc = np.where([fits_plate(C.V, t_, P) for t_ in tries], tc, np.inf)
+                tc = np.where(ts['layer'] <= lay_cap, tc, np.inf)
                 k = int(np.argmin(tc))
                 if tc[k] < c - 1e-6:
                     d, c, moved = tries[k] / np.linalg.norm(tries[k]), tc[k], True
@@ -179,28 +201,19 @@ def place(V, d, lift):
     return W + off, R2 @ R, off
 
 
-def visibility(V, F, up, front, reach=40.0):
-    """Function (centres, normals) -> how visible every face is, see the module doc."""
-    col = sg.Collision(V, F, 0.5)
-
-    def vis(c, n):
-        out = np.zeros(len(c))
-        for i, (p, q) in enumerate(zip(c, n)):
-            if q @ up < -0.5:
-                continue
-            out[i] = sg.exposure(col, p, q, reach=reach) * (0.4 + 0.6 * max(0.0, float(q @ front)))
-        return out
-    return vis
+visibility = sg.visibility
 
 
-def full_rank(rows, w):
-    """rows: list of dict(vis_contacts, contacts, volume, load_over). Returns a score per row (lower is better)."""
-    keys = dict(visible='vis_contacts', support='contacts', volume='volume')
+def full_rank(rows, w, P=sg.Params):
+    """rows: list of dict(vis_contacts, contacts, volume, layer, load_over). Returns a score per row (lower is better).
+    Each measure is divided by its median over the rows; load_over (how far the worst tip is over load_limit)
+    is divided by load_limit, so a tip pulled twice as hard as allowed costs as much as twice the median support."""
+    keys = dict(visible='vis_contacts', support='contacts', volume='volume', layer='layer')
     out = np.zeros(len(rows))
     for wk, rk in keys.items():
         v = np.array([r[rk] for r in rows], float)
         out += w.get(wk, 0) * v / max(np.median(v), 1e-9)
-    return out + np.array([r['load_over'] for r in rows]) * 2.0
+    return out + np.array([r['load_over'] for r in rows]) / P.load_limit * 2.0
 
 
 def main(argv=None):
@@ -223,7 +236,7 @@ def main(argv=None):
     up, front = vec(a.up), vec(a.front)
     front = front - up * (front @ up)
     front /= np.linalg.norm(front)
-    vis_fn = visibility(V, F, up, front)
+    vis_fn = sg.visibility(V, F, up, front)
     cands, C = search(V, F, vis_fn, w, top=a.top)
     cands.append(dict(d=up, score=float('nan'), est={}))        # standing straight up, for comparison
     rows = []
@@ -235,7 +248,7 @@ def main(argv=None):
         P0 = (np.array([x['pos'] for x in touch]).reshape(-1, 3) - off) @ R  # back to the model's own frame
         N0 = np.array([x['normal'] for x in touch]).reshape(-1, 3) @ R
         vc = float(vis_fn(P0, N0).sum()) if len(P0) else 0.0
-        rows.append(dict(c=c, W=W, contacts=s['n_contacts'], vis_contacts=vc, volume=s['volume_total_cm3'],
+        rows.append(dict(c=c, W=W, contacts=s['n_contacts'], vis_contacts=vc, volume=s['volume_total_cm3'], layer=info['max_layer_area'],
                          load=info['load']['u_max'], load_over=max(0.0, info['load']['u_max'] - sg.Params.load_limit),
                          left=s['n_left_out'], lean=math.degrees(math.acos(np.clip(up @ c['d'], -1, 1)))))
     fr = full_rank(rows, w)

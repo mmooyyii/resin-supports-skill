@@ -108,6 +108,15 @@ class Params:
     rib_min_points = 8      # a group needs at least this many points close together to get walls
     rib_min_len = 5.0       # mm, shorter walls are not built
     rib_face = 0.45         # walls only under surfaces whose normal points down at least this much
+    under_weight = 0.5      # how visible a surface facing straight down counts (underside of a skirt, an arm)
+    bottom_band = 3.0       # mm: downward faces this close to the lowest point of the standing model are its bottom
+    plate_x = 211.68        # mm, build volume (ELEGOO Saturn 4 Ultra 16K as I remember it; check your printer)
+    plate_y = 118.37
+    plate_z = 220.0
+    back_weight = 0.15      # how visible a surface facing straight back counts, compared with one facing the front
+    hidden_max = 0.05       # visibility (see visibility()) up to which a surface counts as hidden: walls may go there
+    layer_cap = 2.0         # orientation search: skip directions whose largest layer is over this x the smallest possible
+    visible_min = 0.25      # visibility above which a point added for the peel force or the lever is moved elsewhere
     check_voxel = 0.1       # mm, voxel of the independent check of the result (model + supports cut into layers)
     island_min = 0.1        # mm3 and
     island_min_h = 0.3      # mm: an island left in the result gets a support if it is at least this big and stays
@@ -205,6 +214,35 @@ def shell_labels(F, nv):
 
 
 # ------------------------------------------------------------------- voxels
+_CACHE = {}
+
+
+def _cached(kind, make, keep, V, F, *args):
+    """The same mesh is voxelized many times while supports are placed (every round, every check): keep the last few.
+    Cached objects are only read, never changed."""
+    V = np.ascontiguousarray(V, np.float64)
+    F = np.ascontiguousarray(F)
+    w = np.sin(np.arange(len(V)) * 0.618)           # a fingerprint of the arrays; hashing all bytes took longer than the voxels
+    key = (kind, V.shape, F.shape, tuple(w @ V), tuple(V[::97].ravel()[:300]), int(F.sum()), tuple(F[::89].ravel()[:300]), args)
+    if key in _CACHE:
+        _CACHE[key] = _CACHE.pop(key)                # most recently used last
+        return _CACHE[key]
+    obj = make(V, F, *args)
+    _CACHE[key] = obj
+    same = [k for k in _CACHE if k[0] == kind]
+    for k in same[:-keep]:
+        del _CACHE[k]
+    return obj
+
+
+def voxelize(V, F, h, half=3.0, pad=3, shift=(0.0, 0.0, 0.0)):
+    return _cached('vox', Vox, 6, V, F, h, half, pad, tuple(shift))
+
+
+def collision(V, F, hc, band_mm=4.0):
+    return _cached('col', Collision, 3, V, F, hc, band_mm)
+
+
 class Vox:
     def __init__(self, V, F, h, half=3.0, pad=3, shift=(0.0, 0.0, 0.0)):
         self.h = h
@@ -233,10 +271,21 @@ class Vox:
         return (np.asarray(ijk, float) + self.lo) * self.h - self.shift
 
 
+try:                                                # optional Rust versions of the hot loops (native/build.sh)
+    import sgnative
+except ImportError:
+    sgnative = None
+
+
 def _relax(u, L, h, iters):
     """Geodesic min-plus relaxation of u inside mask L (8-neighbour)."""
     d = np.float32(h * SQ2)
     h = np.float32(h)
+    if sgnative is not None:
+        u = np.ascontiguousarray(u, np.float32)
+        out = sgnative.relax(u.tobytes(), np.ascontiguousarray(L, np.uint8).tobytes(), u.shape[0], u.shape[1],
+                             float(h), float(d), float(BIG), int(iters))
+        return np.frombuffer(out, np.float32).reshape(u.shape).copy()
     for _ in range(iters):
         m = u.copy()
         np.minimum(m[1:, :], u[:-1, :] + h, out=m[1:, :])
@@ -252,6 +301,22 @@ def _relax(u, L, h, iters):
             break
         u = m
     return u
+
+
+def _flood(seed, mask):
+    """The part of mask 4-connected to seed & mask (repeated _dilate & mask until nothing changes)."""
+    if sgnative is not None:
+        out = sgnative.flood4(np.ascontiguousarray(seed, np.uint8).tobytes(), np.ascontiguousarray(mask, np.uint8).tobytes(),
+                              mask.shape[0], mask.shape[1])
+        return np.frombuffer(out, np.uint8).reshape(mask.shape).astype(bool)
+    S = seed & mask
+    n = int(S.sum())
+    while True:
+        S = _dilate(S) & mask
+        m = int(S.sum())
+        if m == n:
+            return S
+        n = m
 
 
 def _dilate(a):
@@ -275,7 +340,7 @@ def find_contacts(V, F, P=Params, log=print, avoid=None):
     t0 = time.time()
     h = P.voxel
     # flat faces at round heights (a base lifted by exactly 5 mm ...) must not coincide with a sample plane
-    vox = Vox(V, F, h, shift=(0.37, 0.41, 0.5))
+    vox = voxelize(V, F, h, shift=(0.37, 0.41, 0.5))
     nx, ny, nz = vox.shape
     D = h / math.tan(math.radians(P.self_angle))    # allowance per layer
     Ru = np.float32(P.radius)                       # limit for u: unsupported distance built up over layers
@@ -339,11 +404,7 @@ def find_contacts(V, F, P=Params, log=print, avoid=None):
                     p0 = np.argwhere(isl)[0]
                     blob = np.zeros_like(isl)
                     blob[p0[0], p0[1]] = True
-                    while True:
-                        nb = _dilate(blob) & isl
-                        if (nb == blob).all():
-                            break
-                        blob = nb
+                    blob = _flood(blob, isl)
                     q = np.argwhere(blob)
                     c = q[np.argmin(((q - q.mean(0)) ** 2).sum(1))]
                     kind = 'island'
@@ -414,6 +475,14 @@ class Collision:
         self.lo = v.lo
         self.S = v.slab(0, v.shape[2])
         self.shape = np.array(self.S.shape)
+        self._nat = None
+
+    def native(self):
+        """The grid on the Rust side (copied once), or None without sgnative."""
+        if self._nat is None and sgnative is not None:
+            self._nat = sgnative.Grid(np.ascontiguousarray(self.S, np.float32).tobytes(), *map(int, self.S.shape),
+                                      [int(x) for x in self.lo], float(self.h))
+        return self._nat
 
     def sdf(self, p):
         idx = np.rint(np.asarray(p) / self.h).astype(int) - self.lo
@@ -504,8 +573,33 @@ def surface_normal(col, p):
     return g / ln if ln > 1e-9 else np.array([0, 0, 1.0])
 
 
+_DIRS = {}
+
+
+def _dirs(n):
+    if n not in _DIRS:
+        _DIRS[n] = _sphere_dirs(n)
+    return _DIRS[n]
+
+
+def _b(a):
+    return np.ascontiguousarray(a, np.float64).tobytes()
+
+
+def exposure_many(col, P, N, reach=80.0):
+    """exposure() for many points at once (rows of P, N)."""
+    P, N = np.asarray(P, float).reshape(-1, 3), np.asarray(N, float).reshape(-1, 3)
+    g = col.native()
+    if g is None or not len(P):
+        return np.array([exposure(col, p, n, reach) for p, n in zip(P, N)])
+    return np.frombuffer(g.exposure(_b(P), _b(N), _b(_dirs(300)), _b(np.arange(1.5, reach, 1.0)), 0.6, 0.15), np.float64).copy()
+
+
 def exposure(col, p, n, reach=80.0):
     """Share of the outward directions at surface point p that do not run into the model."""
+    g = col.native()
+    if g is not None:
+        return float(exposure_many(col, [p], [n], reach)[0])
     d = _sphere_dirs(300)
     d = d[d @ n > 0.15]
     t = np.arange(1.5, reach, 1.0)
@@ -515,6 +609,10 @@ def exposure(col, p, n, reach=80.0):
 
 def openness(col, p, reach=80.0):
     """Share of all directions from point p (in the air) that get away without meeting the model."""
+    g = col.native()
+    if g is not None:
+        return float(np.frombuffer(g.openness(_b(np.asarray(p, float).reshape(1, 3)), _b(_dirs(200)),
+                                              _b(np.arange(1.0, reach, 1.0))), np.float64)[0])
     d = _sphere_dirs(200)
     t = np.arange(1.0, reach, 1.0)
     return float(1 - (col.sdf(p + d[:, None, :] * t[None, :, None]) <= 0).any(1).mean())
@@ -557,7 +655,7 @@ def _land(col, head, P):
 
 def build_structure(V, F, contacts, P=Params, log=print):
     t0 = time.time()
-    col = Collision(V, F, P.coarse)
+    col = collision(V, F, P.coarse)
     pos = np.array([c['pos'] for c in contacts]).reshape(-1, 3)
     nor = np.array([c['normal'] for c in contacts]).reshape(-1, 3)
     n = len(pos)
@@ -1114,7 +1212,7 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
 
     Returns dict(u_max, at, layers_over, new) where u = pull on the worst tip / what it can hold."""
     h = P.load_voxel
-    vox = Vox(V, F, h, shift=(0.37, 0.41, 0.5))
+    vox = voxelize(V, F, h, shift=(0.37, 0.41, 0.5))
     nx, ny, nz = vox.shape
     avoid = np.zeros((0, 3)) if avoid is None else np.asarray(avoid, float).reshape(-1, 3)
     tips = [np.asarray(c['pos'], float) for c, a in zip(contacts, assign) if a not in NO_SUPPORT and c['kind'] != 'rib_leg']
@@ -1270,7 +1368,7 @@ def plan_ribs(V, F, contacts, P=Params, mask=None, log=print):
     set of contact indices."""
     if not contacts:
         return [], set()
-    col = Collision(V, F, 0.25)
+    col = collision(V, F, 0.25)
     low = col.free_height(0.0)                      # lowest model surface above every column
     pos = np.array([c['pos'] for c in contacts]).reshape(-1, 3)
     nor = np.array([c['normal'] for c in contacts]).reshape(-1, 3)
@@ -1412,11 +1510,12 @@ def _build(V, F, points, P, log, rib_mask=None):
     return sc + teeth, st
 
 
-def generate(V, F, P=Params, log=print, avoid=None, rib_mask=None):
+def generate(V, F, P=Params, log=print, avoid=None, rib_mask=None, islands=True):
     """Contact points and structure.
 
     avoid: (m,3) positions that points added for the peel force stay away from.
     rib_mask: with P.ribs, function (pos (n,3), normal (n,3)) -> bool where walls with teeth are allowed.
+    islands: run the independent island check (the slowest step); without it call check_islands() on the result.
     Returns (contacts, info, st); contacts also holds the legs of the walls (kind 'rib_leg') and their teeth."""
     avoid = np.zeros((0, 3)) if avoid is None else np.asarray(avoid, float).reshape(-1, 3)
     for attempt in range(3):
@@ -1446,9 +1545,29 @@ def generate(V, F, P=Params, log=print, avoid=None, rib_mask=None):
             points = [c for c in points if c['kind'] != 'load' or np.linalg.norm(L - c['pos'], axis=1).min() > 1e-6]
             contacts, st = _build(V, F, points, P, log, rib_mask)
     info['n_load'] = sum(1 for c in points if c['kind'] == 'load')
+    st['points'] = points
+    info['islands_checked'] = False
+    _finish(V, F, contacts, info, st, P)
+    if islands:
+        contacts, info, st = check_islands(V, F, contacts, info, st, P, log, rib_mask)
+    return contacts, info, st
+
+
+def _finish(V, F, contacts, info, st, P):
+    held = [c for c, a in zip(contacts, st['assign']) if a not in NO_SUPPORT and c['kind'] != 'rib_leg']
+    info['force_deficit'] = force_deficit(held, info, P)
+    info['load'] = load_check(V, F, contacts, st['assign'], P, fix=False)
+
+
+def check_islands(V, F, contacts, info, st, P=Params, log=print, rib_mask=None):
+    """Independent check of a result of generate(islands=False): anything still printed in mid-air gets a support
+    of its own (features smaller than the analysis voxel can slip through the layer analysis)."""
+    points = list(st['points'])
+    info = dict(info)
     # --- independent check of the result: anything still printed in mid-air gets a support of its own
     #     (features smaller than the analysis voxel can slip through the layer analysis above)
     left = []
+    changed = False
     for attempt in range(3):
         SV, SF = prims_to_mesh(st['prims'], st['kinds']) if st['prims'] else (np.zeros((0, 3)), np.zeros((0, 3), np.int32))
         groups, _ = find_islands(np.concatenate([V, SV]), np.concatenate([F, SF + len(V)]), P.check_voxel, P.plate_tol)
@@ -1460,12 +1579,92 @@ def generate(V, F, P=Params, log=print, avoid=None, rib_mask=None):
             points.append(dict(pos=g['pos'] - np.array([0, 0, P.check_voxel / 2]), normal=np.array([0, 0, -1.0]), kind='island'))
         info['n_islands'] += len(left)
         contacts, st = _build(V, F, points, P, log, rib_mask)
+        st['points'] = points
+        changed = True
     info['islands_left'] = [dict(pos=[round(float(x), 2) for x in g['pos']], volume=round(g['volume'], 3),
                                  height=round(g['height'], 2)) for g in left]
-    held = [c for c, a in zip(contacts, st['assign']) if a not in NO_SUPPORT and c['kind'] != 'rib_leg']
-    info['force_deficit'] = force_deficit(held, info, P)
-    info['load'] = load_check(V, F, contacts, st['assign'], P, fix=False)
+    info['islands_checked'] = True
+    if changed:
+        _finish(V, F, contacts, info, st, P)
     return contacts, info, st
+
+
+# ----------------------------------------------------------- what can be seen
+def visibility(V, F, up, front, reach=40.0, back=None):
+    """Function (points (n,3), normals (n,3)) -> how visible the surface is there, 0..1.
+
+    0 on the bottom (faces down and lies within bottom_band mm of the lowest point of the standing model);
+    otherwise the share of outward directions that do not run into the model within `reach` mm, times
+    back + (1 - back) x the larger of: how much it faces `front`, under_weight x how much it faces down.
+    back = Params.back_weight: a surface facing straight back counts this much, so marks go there; the
+    underside of a skirt or an arm counts more than the back (under_weight) but less than the front.
+    up / front are given in the coordinates of V."""
+    up = np.asarray(up, float) / np.linalg.norm(up)
+    front = np.asarray(front, float)
+    front = front - up * (front @ up)
+    front /= np.linalg.norm(front)
+    back = Params.back_weight if back is None else back
+    col = collision(V, F, 0.5)
+    floor = float((np.asarray(V) @ up).min())
+
+    memo = {}                                       # the same contact points are asked about in every round
+
+    def vis(c, n):
+        c, n = np.asarray(c, float).reshape(-1, 3), np.asarray(n, float).reshape(-1, 3)
+        keys = [(*a, *b) for a, b in zip(np.round(c, 4).tolist(), np.round(n, 4).tolist())]
+        todo = [i for i, k in enumerate(keys) if k not in memo]
+        bottom = [i for i in todo if n[i] @ up < -0.5 and c[i] @ up - floor <= Params.bottom_band]
+        for i in bottom:
+            memo[keys[i]] = 0.0
+        rest = [i for i in todo if keys[i] not in memo]
+        if rest:
+            ex = exposure_many(col, c[rest], n[rest], reach=reach)
+            for i, e in zip(rest, ex):
+                q = n[i]
+                face = max(0.0, float(q @ front), Params.under_weight * float(-(q @ up)))
+                memo[keys[i]] = float(e) * (back + (1 - back) * face)
+        return np.array([memo[k] for k in keys], float)
+    return vis
+
+
+def generate_visible(V, F, P=Params, vis=None, log=print, rounds=6, islands=True):
+    """generate() that keeps marks off visible surfaces where that costs no holding.
+
+    vis: function from visibility(), in the coordinates of V. Points added for the peel force or the lever that
+    land on a surface with vis > visible_min are placed elsewhere, as long as the result holds as well; walls
+    (with P.ribs) are only built where vis <= hidden_max. The island check runs once, on the result
+    (islands=False leaves it to the caller: check_islands())."""
+    mask = (lambda p, n: vis(p, n) <= P.hidden_max) if vis is not None else None
+    avoid = np.zeros((0, 3))
+    best = None
+    for rnd in range(rounds if vis is not None else 1):
+        contacts, info, st = generate(V, F, P, log, avoid=avoid, rib_mask=mask, islands=islands and vis is None)
+        if vis is None:
+            return contacts, info, st
+        bad = _on_visible(contacts, info, st, vis, P)
+        score = (info['force_deficit'], round(max(info['load']['u_max'] - P.load_limit, 0.0), 1), len(bad))
+        if best is None or score < best[0]:         # holding first, looks second
+            best = (score, contacts, info, st)
+        if not len(bad):
+            break
+        log('  %d point(s) for the peel force or the lever on visible surfaces: placing them elsewhere' % len(bad))
+        avoid = np.concatenate([avoid, bad])
+    contacts, info, st = best[1], best[2], best[3]
+    if islands:
+        contacts, info, st = check_islands(V, F, contacts, info, st, P, log, mask)
+        _on_visible(contacts, info, st, vis, P)
+    return contacts, info, st
+
+
+def _on_visible(contacts, info, st, vis, P):
+    """Sets info['on_visible']; returns the points added for the peel force or the lever that sit on visible surfaces."""
+    touch = [(c, a) for c, a in zip(contacts, st['assign']) if c['kind'] != 'rib_leg' and a not in NO_SUPPORT]
+    pos = np.array([c['pos'] for c, _ in touch]).reshape(-1, 3)
+    nor = np.array([c['normal'] for c, _ in touch]).reshape(-1, 3)
+    v = vis(pos, nor) if len(pos) else np.zeros(0)
+    movable = np.array([c['kind'] in ('force', 'load') for c, _ in touch], bool)
+    info['on_visible'] = int((v > P.visible_min).sum())
+    return pos[movable & (v > P.visible_min)]
 
 
 def find_islands(V, F, h=0.1, plate_tol=0.3):
@@ -1478,7 +1677,7 @@ def find_islands(V, F, h=0.1, plate_tol=0.3):
     Returns (groups, n_layers). groups: list of dict(pos, volume, height, area0, z0), largest volume first;
     pos is the middle of the lowest layer of the island.
     """
-    vox = Vox(V, F, h, shift=(0.37, 0.41, 0.5))
+    vox = voxelize(V, F, h, shift=(0.37, 0.41, 0.5))
     nx, ny, nz = vox.shape
     held_prev = None
     loose = []                                       # voxel indices (i, j, k) of unsupported material
@@ -1500,14 +1699,7 @@ def find_islands(V, F, h=0.1, plate_tol=0.3):
                 xs, ys = np.flatnonzero(L.any(1)), np.flatnonzero(L.any(0))
                 x0, x1, y0, y1 = xs[0], xs[-1] + 1, ys[0], ys[-1] + 1
                 Lc = L[x0:x1, y0:y1]
-                S = Lc & held_prev[x0:x1, y0:y1]
-                n = int(S.sum())
-                while True:                          # spread within the layer
-                    S = _dilate(S) & Lc
-                    m = int(S.sum())
-                    if m == n:
-                        break
-                    n = m
+                S = _flood(held_prev[x0:x1, y0:y1], Lc)   # spread within the layer
                 held = np.zeros((nx, ny), bool)
                 held[x0:x1, y0:y1] = S
                 U = Lc & ~S
@@ -1519,25 +1711,14 @@ def find_islands(V, F, h=0.1, plate_tol=0.3):
         return [], nz
     P = np.concatenate(loose)
     # group voxels that touch (26 neighbours)
-    index = {tuple(p): i for i, p in enumerate(P.tolist())}
-    label = np.full(len(P), -1)
-    nb = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1) if (a, b, c) != (0, 0, 0)]
+    if sgnative is not None:
+        mem, st_ = sgnative.group26(np.ascontiguousarray(P, np.int64).tobytes())
+        mem, st_ = np.frombuffer(mem, np.int64), np.append(np.frombuffer(st_, np.int64), len(P))
+        order = [mem[a:b] for a, b in zip(st_[:-1], st_[1:])]
+    else:
+        order = _group26(P)
     groups = []
-    for s in range(len(P)):
-        if label[s] >= 0:
-            continue
-        g = len(groups)
-        label[s] = g
-        stack, members = [s], []
-        while stack:
-            i = stack.pop()
-            members.append(i)
-            x, y, z = P[i]
-            for a, b, c in nb:
-                j = index.get((x + a, y + b, z + c))
-                if j is not None and label[j] < 0:
-                    label[j] = g
-                    stack.append(j)
+    for members in order:
         Q = P[members]
         low = Q[Q[:, 2] == Q[:, 2].min()]
         mid = low[np.argmin(((low - low.mean(0)) ** 2).sum(1))]
@@ -1546,6 +1727,30 @@ def find_islands(V, F, h=0.1, plate_tol=0.3):
                            area0=len(low) * h * h, z0=float(vox.world(low[0])[2])))
     groups.sort(key=lambda g: -g['volume'])
     return groups, nz
+
+
+def _group26(P):
+    """Voxels P (n,3) that touch (26 neighbours), grouped: member indices per group in depth-first order."""
+    index = {tuple(p): i for i, p in enumerate(P.tolist())}
+    label = np.zeros(len(P), bool)
+    nb = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1) if (a, b, c) != (0, 0, 0)]
+    out = []
+    for s in range(len(P)):
+        if label[s]:
+            continue
+        label[s] = True
+        stack, members = [s], []
+        while stack:
+            i = stack.pop()
+            members.append(i)
+            x, y, z = P[i]
+            for a, b, c in nb:
+                j = index.get((x + a, y + b, z + c))
+                if j is not None and not label[j]:
+                    label[j] = True
+                    stack.append(j)
+        out.append(np.array(members, int))
+    return out
 
 
 def outward(V, F):
@@ -1621,9 +1826,31 @@ def report(info, st):
                  info['load']['u_max'], ' at %s' % info['load']['at'] if info['load']['at'] else '', info['load']['layers_over'],
                  info['load']['limit'], info.get('n_load', 0), '' if info['load']['fix'] else ' (report only)'),
              'check of the result %d island(s) left in model + supports' % len(info.get('islands_left', []))]
+    if 'on_visible' in info:
+        lines.insert(1, 'on visible surfaces %d of them' % info['on_visible'])
     for g in info.get('islands_left', []):
         lines.append('                    at (%.1f, %.1f, %.1f): %.2f mm3, unsupported over %.1f mm of height' % (*g['pos'], g['volume'], g['height']))
     return '\n'.join(lines)
+
+
+def cli_params(over, front):
+    """Params with the --set overrides; with --front walls are on unless set otherwise."""
+    P = type('Params', (Params,), dict(over)) if over else Params
+    if front is not None and 'ribs' not in over:
+        P = type('Params', (P,), dict(ribs=1))
+    return P
+
+
+def _orient_job(job):
+    """One orientation candidate of --orient, run in its own process. Without the island check (only the chosen one
+    gets it). Returns (W, R, off, (contacts, info, st))."""
+    import orient_search
+    V, F, up, front, d, lift, over = job
+    P = cli_params(over, front)
+    vis0 = visibility(V, F, up, front)
+    W, R, off = orient_search.place(V, d, lift)
+    vis_c = lambda p, n: vis0((np.asarray(p) - off) @ R, np.asarray(n) @ R)      # noqa: E731
+    return W, R, off, generate_visible(W, F, P, vis_c, lambda *x: None, islands=False)
 
 
 def main(argv=None):
@@ -1635,8 +1862,11 @@ def main(argv=None):
     ap.add_argument('--lift', type=float, help='move the model so its lowest point is this many mm above the plate '
                                                  '(0 = stand it on the plate; default: leave it where it is)')
     ap.add_argument('--view', metavar='PREFIX', help='write PREFIX.glb and PREFIX.json for viewer.html')
-    ap.add_argument('--up', default='0,0,1', help='the "up" direction of the standing model in print coordinates, '
-                                                  'only used to label contacts in the viewer')
+    ap.add_argument('--up', default='0,0,1', help='the "up" direction of the standing model in the coordinates of the input')
+    ap.add_argument('--front', help='the direction the standing model faces (in the coordinates of the input). With it, '
+                                    'points are kept off visible surfaces and walls are used on hidden ones')
+    ap.add_argument('--orient', action='store_true', help='search the print orientation first (needs --front); '
+                                                          'the input may then stand in any pose')
     ap.add_argument('--report', help='write the statistics as JSON')
     ap.add_argument('--set', action='append', default=[], metavar='NAME=VALUE', help='override a parameter, e.g. --set self_angle=50')
     ap.add_argument('-q', '--quiet', action='store_true')
@@ -1653,15 +1883,58 @@ def main(argv=None):
     log = (lambda *x: None) if a.quiet else print
     V, F = load_stl(a.model)
     F = outward(V, F)
-    if a.lift is not None:
-        V = V - [0, 0, V[:, 2].min() - a.lift]
-    contacts, info, st = generate(V, F, P, log)
+    up = np.array([float(x) for x in a.up.split(',')])
+    vis = None
+    if a.front:
+        if 'ribs' not in over:
+            P = type('Params', (P,), dict(ribs=1))
+        front = np.array([float(x) for x in a.front.split(',')])
+        log('visibility ...')
+        vis0 = visibility(V, F, up, front)
+        vis = vis0
+    elif a.orient:
+        ap.error('--orient needs --front')
+    if a.orient:
+        import orient_search
+        cands, _ = orient_search.search(V, F, vis0, top=3, log=log)
+        lift = 5.0 if a.lift is None else a.lift
+        jobs = [(V, F, up, front, c['d'], lift, over) for c in cands]
+        if len(jobs) > 1:                           # the candidates do not depend on each other: one process each
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(len(jobs), mp_context=multiprocessing.get_context('spawn')) as ex:
+                done = list(ex.map(_orient_job, jobs))
+        else:
+            done = [_orient_job(j) for j in jobs]
+        runs = []
+        for W, R, off, res in done:                 # the quick score knows nothing of the lever: run the real thing
+            vis_c = (lambda R, off: lambda p, n: vis0((np.asarray(p) - off) @ R, np.asarray(n) @ R))(R, off)
+            s_ = res[2]['stats']
+            runs.append(dict(W=W, R=R, off=off, vis=vis_c, res=res, contacts=s_['n_contacts'], vis_contacts=res[1].get('on_visible', 0),
+                             volume=s_['volume_total_cm3'], layer=res[1]['max_layer_area'], load_over=max(0.0, res[1]['load']['u_max'] - P.load_limit)))
+            print('  candidate lean %.0f deg: %d contacts, %d on visible surfaces, %.1f cm3, largest layer %.0f mm2, load %.1f' % (
+                math.degrees(math.acos(np.clip(R[2] @ (up / np.linalg.norm(up)), -1, 1))), s_['n_contacts'],
+                res[1].get('on_visible', 0), s_['volume_total_cm3'], res[1]['max_layer_area'], res[1]['load']['u_max']))
+        best = runs[int(np.argmin(orient_search.full_rank(runs, orient_search.WEIGHTS, P)))]
+        V, R, off, vis = best['W'], best['R'], best['off'], best['vis']
+        up = R @ (up / np.linalg.norm(up))
+        print('  orientation: lean %.0f deg from standing' % math.degrees(math.acos(np.clip(up[2], -1, 1))))
+        if a.merged is None:
+            write_stl(a.out.replace('.stl', '') + '-model.stl', V, F)
+        contacts, info, st = best['res']
+        log('island check ...')
+        contacts, info, st = check_islands(V, F, contacts, info, st, P, log, lambda p, n: vis(p, n) <= P.hidden_max)
+        _on_visible(contacts, info, st, vis, P)
+    else:
+        if a.lift is not None:
+            V = V - [0, 0, V[:, 2].min() - a.lift]
+        contacts, info, st = generate_visible(V, F, P, vis, log)
     SV, SF = prims_to_mesh(st['prims'], st['kinds']) if st['prims'] else (np.zeros((0, 3)), np.zeros((0, 3), np.int32))
     write_stl(a.out, SV, SF)
     if a.merged:
         write_stl(a.merged, np.concatenate([V, SV]), np.concatenate([F, SF + len(V)]))
     if a.view:
-        write_view(a.view, V, F, contacts, info, st, [float(x) for x in a.up.split(',')], P=P)
+        write_view(a.view, V, F, contacts, info, st, up, P=P)
     if a.report:
         with open(a.report, 'w') as f:
             json.dump(dict(stats=st['stats'], n_islands=info['n_islands'], n_force=info['n_force'],

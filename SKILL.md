@@ -8,7 +8,10 @@ description: Generate supports for resin (MSLA / SLA / DLP) 3D prints from an or
 `supportgen.py` in this folder takes a closed STL (millimetres, already in print orientation, build
 plate at z = 0) and writes the supports as a second STL plus statistics.
 
-**It is experimental: the default parameters have not been validated by printing.** Always tell the
+**It is experimental.** One figure has been printed with it so far (2026-12, 114 mm, leaning back 30 deg):
+it came off the plate complete, but its sword, a thin blade printed upward from its point, had a single
+contact and came out bent. The cause (the load check lost the blade at its sub-voxel tip) is fixed and has
+a test; the fix itself has not been printed yet. The default parameters are still not validated. Always tell the
 user this, and never present the result as safe to print without their own check.
 
 ## Before running
@@ -30,11 +33,14 @@ user this, and never present the result as safe to print without their own check
 ## Run
 
 ```sh
-"$PY" supportgen.py model.stl -o supports.stl --merged model-with-supports.stl --view out/model
+"$PY" supportgen.py model.stl -o supports.stl --solid model-print.stl --view out/model
 ```
 
-- `-o` supports only; `--merged` model and supports in one STL for the slicer; `--view PREFIX` writes
-  `PREFIX.glb` / `PREFIX.json` for `viewer.html`.
+- `-o` supports only; `--solid` model and supports as **one closed shell** (re-meshed at 0.06 mm): this is the
+  file for the slicer; `--view PREFIX` writes `PREFIX.glb` / `PREFIX.json` for `viewer.html`.
+- Do not give the slicer the `--merged` file: there the supports are separate sticks that cross each other,
+  ELEGOO SatelLite offers to "repair" it (104 intersections on one figure) and the repaired file showed
+  supports as islands.
 - Takes a few seconds to about half a minute for a 2-million-triangle figure.
 
 ## Read the report and tell the user
@@ -66,7 +72,14 @@ Report these to the user in plain words, and always point out:
 - **standing on model** > 0: struts that stand on the model itself (cyan dots); they leave a mark
   where they stand, chosen to be well hidden.
 - **without a route** or **points missing for the peel force** > 0: the result is not usable as is.
-- Before printing: run the slicer's own island detection on the merged file as a second check.
+- **part(s) not checked: no tip was found holding them**: the load check could not follow a piece from its
+  tip (a very thin, leaning end). That piece was not judged at all; look at it in the viewer and add points by
+  hand or lower `load_voxel`. This must not be ignored: it is how a figure's sword ended up on a single tip.
+- **slender pieces**: how far a piece that hangs on its own tips reaches sideways past its nearest tip,
+  compared with `slender_reach` x its thickness; above 1.0 after the run means a point could not be placed.
+- In the slicer: put the file on the plate at **Z = 0** and switch automatic lifting off (the file already has
+  its own lift and feet). SatelLite lifted an imported file by 3 mm, and then reported the whole foot as one
+  island. Then run the slicer's own island detection as a second check.
 
 ## Show it
 
@@ -89,6 +102,7 @@ Parameters are in `class Params` at the top of `supportgen.py`; override with `-
 | stronger hold | lower `area_per_point` (11.1 mm2 of layer area per contact) |
 | thinner / thicker trunks | `trunk_d` (3), `trunk_top_d` (2) |
 | never stand on the model | `--set land_exposure_max=0` (more points get left out) |
+| more / fewer points along thin leaning pieces | lower / raise `slender_reach` (6 x thickness) |
 
 Do not tune parameters to hit a number the user did not ask for; fewer supports means more risk.
 

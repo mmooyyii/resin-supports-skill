@@ -31,6 +31,10 @@
 宽帽檐、平伸的手臂、下面敞开的披风、细腿、细长的杖。接触点的颜色表示所在的面有多平（红色最平）。
 
 > **现状：实验性质。**默认参数**没有**经过打印验证。支撑越少，打印失败的风险越高。
+>
+> 目前只实际打过一件（2026-12，高 114 mm 的手办，后仰 30°）：整件打出来了，但剑弯了。剑是从剑尖往上打的一根细长斜件，
+> 当时整把剑只有剑尖 1 个接触点。原因是受力检查用 0.5 mm 的体素，剑尖比一个体素还细，检查跟丢了这一件，等于没查。
+> 已修（现在剑上有 5 个点）并加了测试 `blade`，修完之后还没有再打过。
 > 用它生成的支撑，打印前请先在查看网页里看一遍，并在切片软件里做一次孤岛检测。
 
 ## 它做什么
@@ -89,20 +93,27 @@ PY="/Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13"
 
 不需要启动 Blender，也不使用 `bpy`。
 
+可选的加速：几个最耗时的循环另有 Rust 版本（`native/` 目录）。装了 [Rust](https://rustup.rs) 后运行
+`sh native/build.sh "$PY"`，会在 `supportgen.py` 旁边生成 `sgnative`，之后自动使用；结果和不用它时逐字节相同，
+只是更快（7 个小示例加 `--orient`：3.7 → 2.5 分钟）。
+
 ## 用法
 
 ```sh
 # 模型已经摆好角度、抬好高度
 $PY supportgen.py model.stl -o supports.stl
 
-# 把模型抬高 4 mm，同时输出"模型 + 支撑"的合并文件和查看数据
-$PY supportgen.py model.stl --lift 4 -o supports.stl --merged print.stl --view out/model
+# 把模型抬高 4 mm，同时输出给切片软件用的文件（模型 + 支撑合成一个封闭壳）和查看数据
+$PY supportgen.py model.stl --lift 4 -o supports.stl --solid print.stl --view out/model
 
 # 改参数
 $PY supportgen.py model.stl --set self_angle=50 --set radius=2.5
 ```
 
-支撑是很多个互相重叠、并且和模型相接的封闭小壳，切片软件切片时会把它们合并。
+`--solid` 把模型和支撑在 0.06 mm 的网格上重新生成成一个封闭壳，这是给切片软件的文件。
+`--merged` 只是把模型和一根根支撑杆放进同一个文件，杆和杆、杆和模型互相穿插：ELEGOO SatelLite 导入时会提示修复
+（一个手办上报了 104 处交叉），修复后的文件里支撑被检测成孤岛，所以不要用它切片。
+导入切片软件后把 Z 设为 0、关掉自动抬升：文件已经带了抬高和底脚，再被抬高 3 mm 的话整个底脚会被报成一个孤岛。
 
 ### 从 glb 开始
 

@@ -36,6 +36,12 @@ underneath, thin legs and a long thin staff. Contact colours show how flat the s
 > **Status: experimental.** The default parameters have **not** been validated by printing.
 > Fewer supports mean a higher risk of a failed print. Look at the result in the viewer and
 > run an island check in your slicer before you print anything made with this tool.
+>
+> One figure has been printed with it so far (2026-12, 114 mm tall, leaning back 30 deg): it came out complete,
+> but its sword was bent. The sword is a thin blade printed upward from its point, and it had a single contact,
+> at the point. Cause: the load check works on 0.5 mm voxels, the point of the blade is thinner than one voxel,
+> so the check lost the blade and never judged it. Fixed (the blade now gets 5 contacts) with a test, `blade`;
+> nothing has been printed since the fix.
 
 ## What it does
 
@@ -102,21 +108,29 @@ PY="/Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13"
 
 Blender itself is not started and `bpy` is not used.
 
+Optional, faster: a few hot loops also exist in Rust (`native/`). With [Rust](https://rustup.rs) installed,
+`sh native/build.sh "$PY"` builds `sgnative` next to `supportgen.py` and it is used automatically; the results
+are the same as without it (checked byte for byte), only faster (the 7 small examples with `--orient`: 3.7 → 2.5 min).
+
 ## Usage
 
 ```sh
 # supports for a model that is already oriented and lifted
 $PY supportgen.py model.stl -o supports.stl
 
-# lift the model 4 mm, also write model + supports in one file and data for the viewer
-$PY supportgen.py model.stl --lift 4 -o supports.stl --merged print.stl --view out/model
+# lift the model 4 mm, also write the file for the slicer (model + supports as one closed shell) and data for the viewer
+$PY supportgen.py model.stl --lift 4 -o supports.stl --solid print.stl --view out/model
 
 # change parameters
 $PY supportgen.py model.stl --set self_angle=50 --set radius=2.5
 ```
 
-The supports are many closed shells that overlap each other and touch the model; slicers merge
-them when slicing.
+`--solid` re-meshes model and supports on a 0.06 mm grid into one closed shell: this is the file for the slicer.
+`--merged` only puts the model and the separate support sticks into one file; the sticks cross each other and
+the model. ELEGOO SatelLite offers to repair such a file (104 intersections on one figure), and in the repaired
+file supports were detected as islands, so do not slice that one.
+In the slicer, set Z to 0 and switch automatic lifting off: the file already has its lift and feet, and lifted
+by another 3 mm the whole foot is reported as one island.
 
 ### Starting from a glb
 

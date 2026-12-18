@@ -349,6 +349,24 @@ def lever():
 
 
 @test
+def blade():
+    """A thin blade that leans and starts at a sharp point, joined to the body only at its upper end (the nail of
+    a figure printed leaning back). The point is thinner than the voxel of the load check and every layer sits a
+    voxel beside the one below: the check must still follow the blade from its tip, and put points along it."""
+    s = _solid((-8, -8, -1), (36, 8, 48))
+    s.add(s.box((-5, -5, 0), (5, 5, 45))).add(s.capsule((30, 0, 8), (4, 0, 40), 0.25, 1.6))
+    r = Result(*s.mesh(), lift=0)
+    bad = r.common()
+    blind = r.info['load'].get('blind', [])
+    expect(not blind, 'the load check lost a part: %s' % blind, bad)
+    on = r.pos[(r.pos[:, 0] > 7) & (r.pos[:, 2] > 6)]
+    expect(len(on) >= 3, 'expected at least 3 contacts along the blade, got %d' % len(on), bad)
+    expect(len(on) == 0 or on[:, 2].max() - on[:, 2].min() > 12, 'contacts should be spread along the blade, not only at its tip', bad)
+    r.note = '%d contacts along the blade (%d added for the load)' % (len(on), r.info['n_load'])
+    return r, bad
+
+
+@test
 def walls():
     """With ribs on, a lifted flat plate gets walls with teeth instead of single tips: teeth on the surface,
     walls clear of the model, nothing left in mid-air, every layer still held."""

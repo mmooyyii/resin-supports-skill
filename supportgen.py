@@ -95,6 +95,12 @@ class Params:
                             #     on three test models (anna face / hornet / figure); 3.0 keeps us at or below it on two of them
     load_rounds = 6         # rounds of adding points where a tip would carry more than it can hold
     load_facing = 0.4       # a point added for the load check sits where the surface normal points down at least this much
+    slender_reach = 6.0     # a piece that hangs on its own tips (a blade, a strand printed from its point) may reach
+                            #     sideways past its nearest tip by at most this many times its thickness there, or it
+                            #     gets another point. Not measured: bending grows with (reach / thickness)^3, and with
+                            #     guessed values for the peel pressure and the stiffness of fresh resin 5..8 keeps the
+                            #     sag at a few percent of the thickness
+    load_blind_h = 1.5      # mm: a part that grows this high while the load check finds no tip holding it is reported
     ribs = 0                # 1 = where many points sit close together on a downward face, use thin walls with a row of
                             #     teeth instead of single tips (generate() can limit this to some spots with rib_mask)
     rib_spacing = 4.0       # mm between neighbouring walls
@@ -211,6 +217,54 @@ def shell_labels(F, nv):
             break
         lab = new
     return lab[F[:, 0]]
+
+
+def solid_union(V, F, voxel=0.06, adaptivity=0.3):
+    """Model and supports as ONE closed shell, for the slicer.
+
+    The supports are separate sticks that run through each other and into the model. A slicer that repairs such a
+    file can cut the sticks where they cross (seen with ELEGOO SatelLite: 104 'intersections' repaired, after
+    which supports were reported as islands). Here everything is turned into a signed distance on a grid of
+    `voxel` mm and meshed again: one surface, nothing crossing. Details smaller than `voxel` are rounded off.
+
+    The result is welded at the precision of an STL file (float32) and cleaned until every edge has exactly two
+    faces. Returns (V, F, problems) with problems = number of edges that still do not."""
+    g = vdb.FloatGrid.createLevelSetFromPolygons(np.asarray(V, float), triangles=np.asarray(F, np.uint32),
+                                                 transform=vdb.createLinearTransform(voxelSize=voxel), halfWidth=3.0)
+    pts, tris, quads = g.convertToPolygons(isovalue=0.0, adaptivity=adaptivity)
+    F2 = np.concatenate([tris.reshape(-1, 3), quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])[:, ::-1]
+    V2, F2, _, _ = largest_shell(np.asarray(pts, float), np.ascontiguousarray(F2).astype(np.int32))
+    V2, inv = np.unique(V2.astype(np.float32), axis=0, return_inverse=True)
+    F2 = inv.reshape(-1)[F2].astype(np.int64)
+    bad = 0
+    for _ in range(6):
+        F2 = F2[(F2[:, 0] != F2[:, 1]) & (F2[:, 1] != F2[:, 2]) & (F2[:, 0] != F2[:, 2])]
+        _, idx, cnt = np.unique(np.sort(F2, axis=1), axis=0, return_inverse=True, return_counts=True)
+        F2 = F2[cnt[idx.reshape(-1)] == 1]          # two faces on the same three points: a flattened sliver, drop both
+        E = np.concatenate([F2[:, [0, 1]], F2[:, [1, 2]], F2[:, [2, 0]]])
+        _, cnt = np.unique(np.sort(E, axis=1), axis=0, return_counts=True)
+        bad = int((cnt != 2).sum())
+        short = E[np.linalg.norm(V2[E[:, 0]].astype(float) - V2[E[:, 1]], axis=1) < 2e-4]
+        if not len(short):
+            break
+        mp = np.arange(len(V2))
+        for a, b in short:                          # merge the two ends of every edge too short for float32
+            a, b = int(a), int(b)
+            while mp[a] != a:
+                a = mp[a]
+            while mp[b] != b:
+                b = mp[b]
+            if a != b:
+                mp[max(a, b)] = min(a, b)
+        while True:
+            nxt = mp[mp]
+            if np.array_equal(nxt, mp):
+                break
+            mp = nxt
+        F2 = mp[F2]
+    used, inv = np.unique(F2, return_inverse=True)
+    V2, F2 = V2[used].astype(np.float64), inv.reshape(-1, 3).astype(np.int32)
+    return V2, outward(V2, F2), bad
 
 
 # ------------------------------------------------------------------- voxels
@@ -1155,15 +1209,20 @@ NO_SUPPORT = (-3, -6, -7, -8)
 
 
 class _UF:
-    """Union-find over runs, with a 'held by the plate' flag and a list of underside voxels per set."""
+    """Union-find over runs, with a 'held by the plate' flag and a list of underside voxels per set.
+
+    born = layer in which the oldest run of the set appeared; joined = two sets that both existed before came
+    together in it (a set that is not joined is one piece growing up from where it started, e.g. a blade)."""
 
     def __init__(self):
-        self.p, self.plate, self.under = [], [], []
+        self.p, self.plate, self.under, self.born, self.joined = [], [], [], [], []
 
-    def add(self, plate):
+    def add(self, plate, k=0):
         self.p.append(len(self.p))
         self.plate.append(plate)
         self.under.append([])
+        self.born.append(k)
+        self.joined.append(False)
         return len(self.p) - 1
 
     def find(self, a):
@@ -1175,7 +1234,7 @@ class _UF:
             p[a], a = r, p[a]
         return r
 
-    def union(self, a, b):
+    def union(self, a, b, k=None):
         a, b = self.find(a), self.find(b)
         if a == b:
             return a
@@ -1183,6 +1242,8 @@ class _UF:
             a, b = b, a
         self.p[b] = a
         self.plate[a] = self.plate[a] or self.plate[b]
+        self.joined[a] = self.joined[a] or self.joined[b] or (k is not None and self.born[a] < k and self.born[b] < k)
+        self.born[a] = min(self.born[a], self.born[b])
         self.under[a].extend(self.under[b])
         self.under[b] = []
         return a
@@ -1228,8 +1289,11 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
     pending = []
     new = []
     u_max, at, over = 0.0, None, 0
+    s_max, s_at = 0.0, None
+    no_tip = {}                                     # root -> [z first, z last, layers, largest layer area, x, y]
     lab_prev = None
     capacity = float(P.area_per_point)
+    wait = max(2, int(math.ceil(P.radius / h)))     # layers a tip keeps looking for the part it holds
     SL = 32
     for z0 in range(0, nz, SL):
         sol = vox.slab(z0, min(nz, z0 + SL)) < 0
@@ -1247,7 +1311,7 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
             sx, sy = np.nonzero(dd == 1)
             _, ey = np.nonzero(dd == -1)
             on_plate = zw <= P.plate_tol
-            ids = np.array([uf.add(on_plate) for _ in range(len(sx))], int)
+            ids = np.array([uf.add(on_plate, k) for _ in range(len(sx))], int)
             lab = np.full((nx, ny), -1, int)
             ln = ey - sy
             lab[np.repeat(sx, ln), np.concatenate([np.arange(a, b) for a, b in zip(sy, ey)])] = np.repeat(ids, ln)
@@ -1256,9 +1320,25 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
             if lab_prev is not None:
                 m = (lab >= 0) & (lab_prev >= 0)
                 pairs.append(np.stack([lab[m], lab_prev[m]], 1))
+            # A thin part that leans (a blade, a strand) moves sideways by a voxel from one layer to the next and
+            # then has no voxel directly below it. A run with nothing directly below is joined to what lies within
+            # one voxel below it; only what has nothing there either starts a part of its own.
+            if lab_prev is not None and len(ids):
+                orphan = np.setdiff1d(ids, np.unique(pairs[1][:, 0]))
+                if len(orphan):
+                    om = np.isin(lab, orphan)
+                    pp = np.full((nx + 2, ny + 2), -1, int)
+                    pp[1:-1, 1:-1] = lab_prev
+                    for di in (-1, 0, 1):
+                        for dj in (-1, 0, 1):
+                            if di or dj:
+                                sh = pp[1 + di:nx + 1 + di, 1 + dj:ny + 1 + dj]
+                                m = om & (sh >= 0)
+                                if m.any():
+                                    pairs.append(np.stack([lab[m], sh[m]], 1))
             pr = np.unique(np.concatenate(pairs), axis=0)
             for a, b in pr:
-                uf.union(int(a), int(b))
+                uf.union(int(a), int(b), k)
             # underside voxels (nothing below) are where new points can go
             if not on_plate:
                 below = np.zeros((nx, ny), bool) if lab_prev is None else lab_prev >= 0
@@ -1266,17 +1346,31 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
                 for i, j in zip(ui[::2], uj[::2]):
                     uf.under[uf.find(int(lab[i, j]))].append((int(i), int(j), k))
             # tips that start here (or a layer or two above, if their voxel was empty)
+            # A sharp or thin end (the point of a blade, a strand of hair) is thinner than a voxel here: the part
+            # then shows up some layers higher and, when it leans, to the side. So a tip keeps looking for its part
+            # over `radius` of height, a voxel further out with every layer, and takes the nearest voxel it finds.
+            # The first voxels of such an end can also be cut off from the rest (a layer with no voxel in between).
+            # A tip whose part is missing in this layer takes the nearest voxel it finds, and the two are one part.
+            here = None
             for t, i, j, tries in tk.get(k, []) + pending:
-                run = -1
-                for di, dj in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)):
-                    ii, jj = i + di, j + dj
-                    if 0 <= ii < nx and 0 <= jj < ny and lab[ii, jj] >= 0:
-                        run = int(lab[ii, jj])
-                        break
-                if run >= 0:
+                if t in tip_run:
+                    if here is None:
+                        here = set(uf.find(int(a)) for a in ids)
+                    if uf.find(tip_run[t]) in here:
+                        continue
+                r = min(1 + tries, wait)
+                i0, j0 = max(0, i - r), max(0, j - r)
+                win = lab[i0:i + r + 1, j0:j + r + 1]
+                wi, wj = np.nonzero(win >= 0)
+                if len(wi):
+                    n = int(np.argmin((wi + i0 - i) ** 2 + (wj + j0 - j) ** 2))
+                    run = int(win[wi[n], wj[n]])
+                    if t in tip_run:
+                        uf.union(tip_run[t], run)
+                        here = None
                     tip_run[t] = run
                     tip_xy[t] = tips[t][:2]
-            pending = [(t, i, j, n + 1) for t, i, j, n in tk.get(k, []) + pending if t not in tip_run and n < 2]
+            pending = [(t, i, j, n + 1) for t, i, j, n in tk.get(k, []) + pending if n < wait]
             # load per part hanging on supports
             roots = {}
             xw = (np.arange(nx) + vox.lo[0]) * h - vox.shift[0]
@@ -1285,29 +1379,50 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
                 rt = uf.find(int(rid))
                 if uf.plate[rt]:
                     continue
-                e = roots.setdefault(rt, [0.0, 0.0, 0.0])
+                e = roots.setdefault(rt, [0.0, 0.0, 0.0, 1e9, -1e9, 1e9, -1e9])
                 w = (b - a) * h * h
                 e[0] += w
                 e[1] += w * xw[x]
                 e[2] += w * (yw0 + (a + b - 1) / 2 * h)
+                e[3], e[4] = min(e[3], xw[x]), max(e[4], xw[x])
+                e[5], e[6] = min(e[5], yw0 + a * h), max(e[6], yw0 + (b - 1) * h)
             if not roots:
                 lab_prev = lab
                 continue
             by_root = {}
             for t, run in tip_run.items():
                 by_root.setdefault(uf.find(run), []).append(t)
-            for rt, (A, sxw, syw) in roots.items():
+            for rt, (A, sxw, syw, x0, x1, y0, y1) in roots.items():
                 C = np.array([sxw / A, syw / A])
+                # one piece growing up from where it started (not yet joined with another): it also bends. How far
+                # its newest layer may reach sideways past the nearest tip is limited by how thick it is there.
+                solo = not uf.joined[rt]
+                width = max(h, A / math.hypot(x1 - x0 + h, y1 - y0 + h))
+                s = 0.0
                 for _ in range(6 if fix else 1):
                     ts = by_root.get(rt, [])
                     if not ts:
+                        # a part that hangs on no tip the check could find: nothing to share the force, so it
+                        # cannot be judged here. It is recorded and reported, never passed over in silence.
                         u = 0.0
+                        e = None
+                        for key in [key for key in no_tip if key != rt and uf.find(key) == rt]:
+                            o = no_tip.pop(key)
+                            e = o if e is None else [min(e[0], o[0]), max(e[1], o[1]), e[2] + o[2], max(e[3], o[3])] + (e[4:] if e[0] <= o[0] else o[4:])
+                        o = no_tip.get(rt)
+                        if o is not None:
+                            e = o if e is None else [min(e[0], o[0]), max(e[1], o[1]), e[2] + o[2], max(e[3], o[3])] + (e[4:] if e[0] <= o[0] else o[4:])
+                        if e is None:
+                            e = [zw, zw, 0, 0.0, float(C[0]), float(C[1])]
+                        e[1], e[2], e[3] = zw, e[2] + 1, max(e[3], A)
+                        no_tip[rt] = e
                         break
                     xy = np.array([tip_xy[t] for t in ts])
                     f = _tip_share(xy, C, A * P.peel_factor, P.radius)
                     u = float(f.max()) / capacity
                     worst = xy[int(f.argmax())]
-                    if u <= P.load_limit or not fix:
+                    s = math.sqrt(float(((xy - C) ** 2).sum(1).min())) / (P.slender_reach * width) if solo else 0.0
+                    if (u <= P.load_limit and s <= 1.0) or not fix:
                         break
                     # a new point on the underside of this part, as close as possible to where the force pulls
                     cand = np.array([c for c in uf.under[rt] if c[2] < k], float).reshape(-1, 3)
@@ -1343,15 +1458,21 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
                         tip_run[t] = rt
                         tip_xy[t] = pos[:2]
                         by_root.setdefault(rt, []).append(t)
-                        new.append(dict(pos=pos, normal=nrm, kind='load'))
+                        new.append(dict(pos=pos, normal=nrm, kind='load', why='pull' if u > P.load_limit else 'reach'))
                     if not placed:
                         break
                 if u > P.load_limit:
                     over += 1
+                if s > s_max:
+                    s_max, s_at = s, [round(float(C[0]), 1), round(float(C[1]), 1), round(float(zw), 1)]
                 if u > u_max:
                     u_max, at = u, [round(float(worst[0]), 1), round(float(worst[1]), 1), round(float(zw), 1)]
             lab_prev = lab
-    return dict(u_max=u_max, at=at, layers_over=over, new=new, limit=P.load_limit, fix=int(P.load_fix))
+    blind = [dict(at=[round(e[4], 1), round(e[5], 1), round(e[0], 1)], height=round(e[2] * h, 1), area=round(e[3], 1))
+             for e in no_tip.values() if e[2] * h >= P.load_blind_h]
+    blind.sort(key=lambda g: -g['height'])
+    return dict(u_max=u_max, at=at, layers_over=over, new=new, limit=P.load_limit, fix=int(P.load_fix), blind=blind,
+                reach_max=s_max, reach_at=s_at)
 
 
 # ----------------------------------------------------------- walls
@@ -1545,6 +1666,7 @@ def generate(V, F, P=Params, log=print, avoid=None, rib_mask=None, islands=True)
             points = [c for c in points if c['kind'] != 'load' or np.linalg.norm(L - c['pos'], axis=1).min() > 1e-6]
             contacts, st = _build(V, F, points, P, log, rib_mask)
     info['n_load'] = sum(1 for c in points if c['kind'] == 'load')
+    info['n_reach'] = sum(1 for c in points if c['kind'] == 'load' and c.get('why') == 'reach')
     st['points'] = points
     info['islands_checked'] = False
     _finish(V, F, contacts, info, st, P)
@@ -1826,6 +1948,15 @@ def report(info, st):
                  info['load']['u_max'], ' at %s' % info['load']['at'] if info['load']['at'] else '', info['load']['layers_over'],
                  info['load']['limit'], info.get('n_load', 0), '' if info['load']['fix'] else ' (report only)'),
              'check of the result %d island(s) left in model + supports' % len(info.get('islands_left', []))]
+    if info['load'].get('reach_max', 0) > 0:
+        lines.insert(-1, 'slender pieces      reach past the nearest tip up to %.1f x the allowed %.0f x thickness%s, %d point(s) added for it' % (
+            info['load']['reach_max'], Params.slender_reach, ' at %s' % info['load']['reach_at'] if info['load']['reach_max'] > 1 else '',
+            info.get('n_reach', 0)))
+    blind = info['load'].get('blind', [])
+    if blind:
+        lines.insert(-1, '                    %d part(s) not checked: no tip was found holding them' % len(blind))
+        for g in blind[:8]:
+            lines.insert(-1, '                    from (%.1f, %.1f, %.1f) over %.1f mm of height, layer area up to %.0f mm2' % (*g['at'], g['height'], g['area']))
     if 'on_visible' in info:
         lines.insert(1, 'on visible surfaces %d of them' % info['on_visible'])
     for g in info.get('islands_left', []):
@@ -1858,7 +1989,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='Generate resin print supports for an oriented STL (mm, build plate at z = 0).')
     ap.add_argument('model', help='binary STL, already in print orientation')
     ap.add_argument('-o', '--out', default='supports.stl', help='supports only (default: supports.stl)')
-    ap.add_argument('--merged', help='also write model + supports into one STL')
+    ap.add_argument('--merged', help='also write model + supports into one STL (the supports stay separate sticks that cross '
+                                     'each other: a slicer may want to repair this file, prefer --solid)')
+    ap.add_argument('--solid', help='also write model + supports as ONE closed shell (re-meshed at 0.06 mm): the file for the slicer')
     ap.add_argument('--lift', type=float, help='move the model so its lowest point is this many mm above the plate '
                                                  '(0 = stand it on the plate; default: leave it where it is)')
     ap.add_argument('--view', metavar='PREFIX', help='write PREFIX.glb and PREFIX.json for viewer.html')
@@ -1933,6 +2066,13 @@ def main(argv=None):
     write_stl(a.out, SV, SF)
     if a.merged:
         write_stl(a.merged, np.concatenate([V, SV]), np.concatenate([F, SF + len(V)]))
+    if a.solid:
+        log('one closed shell ...')
+        UV, UF, bad = solid_union(np.concatenate([V, SV]), np.concatenate([F, SF + len(V)]))
+        write_stl(a.solid, UV, UF)
+        print('one closed shell    %d triangles, %.1f cm3 (model %.1f + supports %.1f)%s' % (
+            len(UF), mesh_volume(UV, UF), mesh_volume(V, F), st['stats']['volume_total_cm3'],
+            '' if not bad else '; %d edge(s) without exactly two faces: the slicer may ask to repair it' % bad))
     if a.view:
         write_view(a.view, V, F, contacts, info, st, up, P=P)
     if a.report:
@@ -1941,7 +2081,7 @@ def main(argv=None):
                            max_layer_area=info['max_layer_area'], force_deficit=info['force_deficit'],
                            islands_left=info['islands_left']), f, default=float, indent=1)
     print(report(info, st))
-    print('written', a.out + (', ' + a.merged if a.merged else '') + (', %s.glb/.json' % a.view if a.view else ''))
+    print('written', a.out + (', ' + a.merged if a.merged else '') + (', ' + a.solid if a.solid else '') + (', %s.glb/.json' % a.view if a.view else ''))
     return 0
 
 

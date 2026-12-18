@@ -45,10 +45,14 @@ class Params:
     area_per_point = 11.1   # mm2 of layer area one contact point can hold against the peel force
                             #     (value used by PrusaSlicer for 0.4 mm tips; not measured on this printer)
     min_spacing = 1.0       # mm, points added for the peel force keep at least this distance
-    radius = 2.8            # mm, a contact point holds the surface within this distance; also the limit for
+    radius = 2.4            # mm, a contact point holds the surface within this distance; also the limit for
                             #     unsupported distance that builds up over several layers on a slope
-    cantilever = 1.2        # mm, how far a single layer may stick out past the layer below without a point
+    cantilever = 1.0        # mm, how far a single layer may stick out past the layer below without a point
+                            #     (radius was 2.8 and cantilever 1.2 until the first print with this tool went wrong:
+                            #     until a few prints have come out well the defaults stay on the careful side)
     tip_d = 0.4             # mm, diameter where the tip touches the model
+    island_tip_d = 0.6      # mm, the same for the point that holds an island: a whole piece of the model starts on
+                            #     it, and if it lets go that piece is lost (not measured)
     tip_len = 2.5           # mm, tip length
     tip_base_d = 1.0        # mm, tip diameter at the branch end
     tip_sink = 0.15         # mm, how far the tip goes into the model
@@ -90,9 +94,9 @@ class Params:
                             #     (a tilting vat peels more gently; lower this once it is measured)
     load_voxel = 0.5        # mm, voxel of the load check
     load_fix = 1            # 1 = add points where the load check finds a tip pulled with more than load_limit; 0 = only report
-    load_limit = 3.0        # accepted pull on the worst tip, in units of area_per_point of layer area. Not measured: chosen
-                            #     against ELEGOO SatelLite, whose default supports reach 0.8 / 3.5 / 11.1 in the same check
-                            #     on three test models (anna face / hornet / figure); 3.0 keeps us at or below it on two of them
+    load_limit = 1.5        # accepted pull on the worst tip, in units of area_per_point of layer area. Not measured.
+                            #     ELEGOO SatelLite's default supports reach 0.8 / 3.5 / 11.1 in the same check on three
+                            #     test models; this was 3.0 until the first print with this tool went wrong
     load_rounds = 6         # rounds of adding points where a tip would carry more than it can hold
     load_facing = 0.4       # a point added for the load check sits where the surface normal points down at least this much
     slender_reach = 6.0     # a piece that hangs on its own tips (a blade, a strand printed from its point) may reach
@@ -941,7 +945,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
             add(pos[j] - tipdir[j] * P.tip_sink, mid, P.tip_d / 2, P.land_d / 2, 'landed')
             add(mid, pins[j] + tipdir[j] * P.tip_sink, P.land_d / 2, P.land_tip_d / 2, 'landed')
             continue
-        td = contacts[j].get('tip_d', P.tip_d)
+        td = contacts[j].get('tip_d', P.island_tip_d if contacts[j]['kind'] == 'island' else P.tip_d)
         add(pos[j] - tipdir[j] * P.tip_sink, heads[j], td / 2, max(P.tip_base_d, td) / 2, 'tips')
     trunks = []
     for ti, t in tinfo.items():

@@ -50,13 +50,14 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
 
 1. **Contact points** — the model is analysed layer by layer on a 0.25 mm voxel grid.
    - An *island* (a region that starts in mid-air) always gets a point.
-   - A single layer may stick out past the layer below by `cantilever` (1.2 mm).
+   - A single layer may stick out past the layer below by `cantilever` (1.0 mm).
    - On a slope, only the part of each layer's overhang beyond what a `self_angle` (55°) slope would
-     give is counted; when it adds up to `radius` (2.8 mm) a point is placed. Flat surfaces get
-     points every ~2.8 mm, steeper ones fewer, surfaces steeper than 55° none.
+     give is counted; when it adds up to `radius` (2.4 mm) a point is placed. Flat surfaces get
+     points every ~2.4 mm, steeper ones fewer, surfaces steeper than 55° none.
    - Every layer needs one point per `area_per_point` (11.1 mm²) of its area at or below it, so the
      part is not pulled off its supports. Missing points are added at that height.
-2. **Structure** — every contact gets a thin tip (0.4 mm at the model).
+2. **Structure** — every contact gets a thin tip (0.4 mm at the model; 0.6 mm for the point that
+   holds an island, because a whole piece of the model starts on it).
    - Tips are joined by branches (45° or steeper) to tapered vertical **trunks** standing on the plate;
      low tips get their own pillar. Tall trunks are braced, all feet are tied together by flat bars.
    - A tip that cannot reach the plate is routed around the model.
@@ -73,11 +74,12 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
      faces nobody sees (the bottom of a base); `generate(..., rib_mask=...)` limits it to such spots.
 3. **Load check (lever)** — the peel force pulls where the newest layer is. Every part that hangs on supports
    is treated as rigid and the force is shared by the tips that already hold it; a tip far from where the
-   force pulls gets more (a lever). Where the worst tip would hold more than `load_limit` (3.0) times what
+   force pulls gets more (a lever). Where the worst tip would hold more than `load_limit` (1.5) times what
    `area_per_point` of layer area pulls, a point is added on the underside of that part, at the spot that
-   unloads the worst tip most. A plate standing at 60° held at its lower edge goes from 18.5 to 2.7 with 25
+   unloads the worst tip most. A plate standing at 60° held at its lower edge goes from 20.7 to 1.4 with 48
    more points. The limit is **not measured**: ELEGOO SatelLite's default supports reach 0.8 / 3.5 / 11.1 in the
-   same check on three test models, and 3.0 keeps this tool at or below it on two of them. `--set load_fix=0`
+   same check on three test models. The limit was 3.0 until the first print with this tool went wrong; it stays
+   at 1.5 until a few prints have come out well. `--set load_fix=0`
    only reports.
 4. **Check of the result** — model + supports are cut into 0.1 mm layers once more by a separate pass that
    shares nothing with step 1: whatever would still be printed in mid-air gets a support of its own, and the
@@ -198,10 +200,13 @@ All in `class Params` at the top of `supportgen.py`. The ones that matter most:
 | name | default | meaning |
 |---|---|---|
 | `self_angle` | 55° | surfaces steeper than this (from horizontal) need no points of their own |
-| `cantilever` | 1.2 mm | how far one layer may stick out past the layer below |
-| `radius` | 2.8 mm | distance a contact point holds; spacing on flat surfaces |
+| `cantilever` | 1.0 mm | how far one layer may stick out past the layer below |
+| `radius` | 2.4 mm | distance a contact point holds; spacing on flat surfaces |
 | `area_per_point` | 11.1 mm² | layer area one contact can hold against the peel force |
 | `tip_d` | 0.4 mm | contact diameter |
+| `island_tip_d` | 0.6 mm | contact diameter of the point that holds an island |
+| `load_limit` | 1.5 | accepted pull on the worst tip, in units of `area_per_point` |
+| `slender_reach` | 6 | how many times its thickness a piece hanging on its own tips may reach past its nearest tip |
 | `trunk_d` / `trunk_top_d` | 3 / 2 mm | trunk diameter at the bottom / top |
 | `gap_min` | 4 mm | gaps narrower than this get no removable supports |
 | `land_exposure_max` | 0.25 | how hidden a spot must be before a strut may stand on it |

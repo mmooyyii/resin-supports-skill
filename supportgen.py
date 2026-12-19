@@ -68,7 +68,11 @@ class Params:
     trunk_top_d = 2.0       # mm, trunk diameter at the top: trunks taper, the load is smaller higher up
     trunk_d_max = 5.0       # mm
     slender = 30.0          # trunks and tall pillars are at least height / slender thick
-    relax = ((35.0, 35.0), (55.0, 30.0))   # (reach mm, angle deg) for tips the first pass could not reach
+    relax = ((30.0, 45.0), (40.0, 45.0))   # (reach mm, angle deg) for tips the first pass could not reach: they may also
+                            #     drop straight down first. No strut is flatter than 45 deg (these were 35 and 30 deg
+                            #     with up to 55 mm reach at first: long, flat and springy), and the longer reach only
+                            #     leads to trunks that stand anyway: a new trunk is never further than branch_reach
+                            #     from the tips it is put up for
     relax_branch_d = 1.5    # mm, branches of the relaxed passes are longer and flatter, so thicker
     foot_d = 6.0            # mm, trunk foot diameter
     foot_h = 4.0            # mm, trunk foot height
@@ -78,11 +82,11 @@ class Params:
     low_z = 8.0             # mm, tips lower than this get their own pillar
     clearance = 0.6         # mm, distance kept between structure and model
     brace_d = 1.5           # mm, diagonal braces between neighbouring trunks
-    brace_angle = 35.0      # deg from horizontal
+    brace_angle = 45.0      # deg from horizontal
     brace_min_h = 15.0      # mm, only trunks at least this tall are braced (40 until the first print: a trunk is a
                             #     pole that stands on one foot, the branches pull at it from the side, and only
                             #     triangles keep it from swaying)
-    brace_span = 45.0       # mm, max distance between braced trunks
+    brace_span = 30.0       # mm, max distance between braced trunks
     brace_first = 8.0       # mm, height of the first brace
     brace_step = 20.0       # mm, vertical spacing of braces
     leg_angle = 60.0        # deg from horizontal: a trunk with no neighbour to lean on gets two legs at this angle;
@@ -821,6 +825,8 @@ def build_structure(V, F, contacts, P=Params, log=print):
                 best = None
                 for ci, (idx, zz) in enumerate(feas):
                     m = assign[idx] == -1
+                    if ci not in chosen:                # a new trunk only for tips close to it
+                        m &= np.linalg.norm(heads[idx, :2] - C[ci], axis=1) <= P.branch_reach
                     k = int(m.sum())
                     if k < min_group and not (k and ci in chosen):
                         continue
@@ -1139,6 +1145,8 @@ class _PathGrid:
         self.S = col.S[o[0]::2, o[1]::2, o[2]::2]
         self.org = (col.lo + o) * col.h              # world position of cell (0,0,0); cells are 1 mm apart
         self.join = np.zeros(self.S.shape, bool)
+        self.owner = np.full(self.S.shape, -1, np.int32)     # which trunk or path a join cell belongs to
+        self.axes = []                                       # its axis, a list of points
 
     def cell(self, p):
         return np.clip(np.rint(np.asarray(p) - self.org).astype(int), 0, np.array(self.S.shape) - 1)
@@ -1147,12 +1155,16 @@ class _PathGrid:
         c0 = self.cell((xy[0], xy[1], z0))
         c1 = self.cell((xy[0], xy[1], z1))
         self.join[c0[0], c0[1], c0[2]:c1[2] + 1] = True
+        self.owner[c0[0], c0[1], c0[2]:c1[2] + 1] = len(self.axes)
+        self.axes.append(np.array([[xy[0], xy[1], z0], [xy[0], xy[1], z1]], float))
 
     def mark_path(self, path):
         for p0, p1 in zip(path[:-1], path[1:]):
             for t in np.linspace(0, 1, int(np.linalg.norm(p1 - p0)) + 2):
                 c = self.cell(p0 + (p1 - p0) * t)
                 self.join[c[0], c[1], c[2]] = True
+                self.owner[c[0], c[1], c[2]] = len(self.axes)
+        self.axes.append(np.array(path, float))
 
     def route(self, head, clr):
         free = self.S >= clr
@@ -1218,6 +1230,20 @@ class _PathGrid:
             if np.linalg.norm(np.cross(a, b)) > 1e-6:
                 out.append(pts[i])
         out.append(pts[-1])
+        # where the path meets a trunk or an earlier path it ends on the axis of that one, not a cell beside it:
+        # its end then lies inside the other and no rim of it is left hanging in the air
+        oid = int(self.owner[goal[0], goal[1], cells[0][2]])
+        if oid >= 0 and len(out) >= 2:
+            ax = self.axes[oid]
+            best = None
+            for a, b in zip(ax[:-1], ax[1:]):
+                t = float(np.clip((out[-1] - a) @ (b - a) / max((b - a) @ (b - a), 1e-12), 0, 1))
+                q = a + (b - a) * t
+                dd = float(np.linalg.norm(q - out[-1]))
+                if best is None or dd < best[0]:
+                    best = (dd, q)
+            if best is not None and best[0] <= 2.0:
+                out[-1] = best[1]
         return out
 
 

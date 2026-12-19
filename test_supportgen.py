@@ -86,6 +86,10 @@ class Result:
             worst = min(worst, float((np.where(d >= 3.9, 99.0, d) - (r0 + (r1 - r0) * t)).min()))
         if worst < 0.2:
             bad.append('structure comes within %.2f mm of the model' % worst)
+        flat = [math.degrees(math.asin(abs(p1[2] - p0[2]) / np.linalg.norm(p1 - p0))) for (p0, p1, r0, r1), k
+                in zip(self.st['prims'], self.st['kinds']) if k in ('branches', 'braces') and np.linalg.norm(p1 - p0) > 1.0]
+        if flat and min(flat) < 44.0:
+            bad.append('a branch or brace is only %.0f deg from horizontal' % min(flat))
         isl = islands_independent(self.V, self.F)
         for q, cells in isl:
             if not self.n or min(np.linalg.norm(self.pos - c, axis=1).min() for c in cells) > 2.0:

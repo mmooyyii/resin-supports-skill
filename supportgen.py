@@ -941,6 +941,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
                 if assign[j] == -4:
                     break
     # --- last resort: a short strut that stands on the model below, but only on a spot that is well hidden
+    must = [c['kind'] == 'island' or bool(c.get('must')) for c in contacts]
     landed = {}
     pins = {}
     tg = np.arange(0.3, 12.0, 0.1)
@@ -949,7 +950,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
         ray = col.sdf(pos[j] + tipdir[j][None] * tg[:, None]) <= 0.05
         gap = float(tg[ray.argmax()]) if ray.any() else 99.0
         if gap < P.gap_min:
-            if contacts[j]['kind'] == 'island':     # an island must be held: a pin straight across the gap
+            if must[j]:                             # an island must be held: a pin straight across the gap
                 pins[j] = pos[j] + tipdir[j] * gap
                 assign[j] = -5
             else:
@@ -959,10 +960,10 @@ def build_structure(V, F, contacts, P=Params, log=print):
         if res is None:
             continue
         end, dirv, ex, on_plate = res
-        if not on_plate and contacts[j]['kind'] != 'island' and openness(col, heads[j], reach=P.land_open_reach) < P.land_open_min:
+        if not on_plate and not must[j] and openness(col, heads[j], reach=P.land_open_reach) < P.land_open_min:
             assign[j] = -8                          # deep in a hole: the strut could not be cut out again
             landed[j] = (end, dirv, ex, on_plate, False)
-        elif ex > P.land_exposure_max and contacts[j]['kind'] != 'island':
+        elif ex > P.land_exposure_max and not must[j]:
             assign[j] = -6                          # the only landing spots are in plain sight: leave it out
             landed[j] = (end, dirv, ex, on_plate, False)
         else:
@@ -1591,7 +1592,10 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
                         tip_run[t] = rt
                         tip_xy[t] = pos[:2]
                         by_root.setdefault(rt, []).append(t)
-                        new.append(dict(pos=pos, normal=nrm, kind='load', why='pull' if u > lim else 'reach'))
+                        # on a part that few tips hold the point is needed like the one under an island: it gets
+                        # a support even where one is hard to cut out again or stands in sight
+                        new.append(dict(pos=pos, normal=nrm, kind='load', why='pull' if u > lim else 'reach',
+                                        must=bool(len(ts) <= P.load_few and u > lim)))
                     if not placed:
                         break
                 if u > lim:

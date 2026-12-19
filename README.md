@@ -50,10 +50,10 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
 
 1. **Contact points** — the model is analysed layer by layer on a 0.25 mm voxel grid.
    - An *island* (a region that starts in mid-air) always gets a point.
-   - A single layer may stick out past the layer below by `cantilever` (1.0 mm).
+   - A single layer may stick out past the layer below by `cantilever` (1.2 mm).
    - On a slope, only the part of each layer's overhang beyond what a `self_angle` (55°) slope would
-     give is counted; when it adds up to `radius` (2.4 mm) a point is placed. Flat surfaces get
-     points every ~2.4 mm, steeper ones fewer, surfaces steeper than 55° none.
+     give is counted; when it adds up to `radius` (2.8 mm) a point is placed. Flat surfaces get
+     points every ~2.8 mm, steeper ones fewer, surfaces steeper than 55° none.
    - Every layer needs one point per `area_per_point` (11.1 mm²) of its area at or below it, so the
      part is not pulled off its supports. Missing points are added at that height.
 2. **Structure** — every contact gets a thin tip (0.4 mm at the model; 0.6 mm for the point that
@@ -206,8 +206,8 @@ All in `class Params` at the top of `supportgen.py`. The ones that matter most:
 | name | default | meaning |
 |---|---|---|
 | `self_angle` | 55° | surfaces steeper than this (from horizontal) need no points of their own |
-| `cantilever` | 1.0 mm | how far one layer may stick out past the layer below |
-| `radius` | 2.4 mm | distance a contact point holds; spacing on flat surfaces |
+| `cantilever` | 1.2 mm | how far one layer may stick out past the layer below |
+| `radius` | 2.8 mm | distance a contact point holds; spacing on flat surfaces |
 | `area_per_point` | 11.1 mm² | layer area one contact can hold against the peel force |
 | `tip_d` | 0.4 mm | contact diameter |
 | `island_tip_d` | 0.6 mm | contact diameter of the point that holds an island |

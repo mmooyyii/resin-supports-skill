@@ -45,11 +45,12 @@ class Params:
     area_per_point = 11.1   # mm2 of layer area one contact point can hold against the peel force
                             #     (value used by PrusaSlicer for 0.4 mm tips; not measured on this printer)
     min_spacing = 1.0       # mm, points added for the peel force keep at least this distance
-    radius = 2.4            # mm, a contact point holds the surface within this distance; also the limit for
+    radius = 2.8            # mm, a contact point holds the surface within this distance; also the limit for
                             #     unsupported distance that builds up over several layers on a slope
-    cantilever = 1.0        # mm, how far a single layer may stick out past the layer below without a point
-                            #     (radius was 2.8 and cantilever 1.2 until the first print with this tool went wrong:
-                            #     until a few prints have come out well the defaults stay on the careful side)
+    cantilever = 1.2        # mm, how far a single layer may stick out past the layer below without a point
+                            #     (the first print with this tool used these two values: what went wrong on it was
+                            #     the load on a piece held by few tips and the thin structure, not the spacing.
+                            #     For a day they were 2.4 and 1.0, which put a third more points on the same figure)
     tip_d = 0.4             # mm, diameter where the tip touches the model
     island_tip_d = 0.6      # mm, the same for the point that holds an island: a whole piece of the model starts on
                             #     it, and if it lets go that piece is lost (not measured)
@@ -1556,9 +1557,11 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
                     far = np.ones(len(cw), bool)
                     for q in avoid:
                         far &= ((cw - q) ** 2).sum(1) > P.radius ** 2
-                    d2 = np.full(len(cw), np.inf)           # distance to the nearest tip that holds this part
+                    d2 = np.full(len(cw), np.inf)           # distance to the nearest tip that holds this part ...
                     for q in [tip_xy[t] for t in ts]:
                         d2 = np.minimum(d2, ((cw[:, :2] - q) ** 2).sum(1))
+                    for q in tips:                          # ... or to any other tip (one a layer higher is not holding yet)
+                        d2 = np.minimum(d2, ((cw - q) ** 2).sum(1))
                     # among the nearest candidates that face down, take the one that unloads the worst tip most.
                     # On a small piece every spot can be closer than `radius` to a tip: then closer spots are taken
                     best = None

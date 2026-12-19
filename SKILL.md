@@ -97,9 +97,10 @@ Parameters are in `class Params` at the top of `supportgen.py`; override with `-
 | the user wants | change |
 |---|---|
 | fewer points on slopes | lower `self_angle` (default 55; 45 is aggressive) |
-| more points / safer | raise `self_angle`, lower `radius` (2.4), `cantilever` (1.0) or `load_limit` (1.5) |
+| more points / safer | raise `self_angle`, lower `radius` (2.4), `cantilever` (1.0), `load_limit` (1.5, parts on few tips) or `load_limit_many` (2.5, parts on many tips) |
+| stiffer structure | lower `branch_slender` (10: a branch is length / 10 thick at the trunk), raise `branch_d_max` (2), lower `brace_min_h` (15) |
 | smaller marks | lower `tip_d` (0.4) or `island_tip_d` (0.6) - weaker hold |
-| the less careful defaults used before the first print | `--set load_limit=3 --set radius=2.8 --set cantilever=1.2 --set island_tip_d=0.4` |
+| the less careful defaults used before the first print | `--set load_limit=3 --set load_limit_many=3 --set radius=2.8 --set cantilever=1.2 --set island_tip_d=0.4 --set branch_slender=99 --set brace_min_h=40` |
 | stronger hold | lower `area_per_point` (11.1 mm2 of layer area per contact) |
 | thinner / thicker trunks | `trunk_d` (3), `trunk_top_d` (2) |
 | never stand on the model | `--set land_exposure_max=0` (more points get left out) |
@@ -114,7 +115,7 @@ Do not tune parameters to hit a number the user did not ask for; fewer supports 
   supports there and uses "export model and supports"; the viewer then shows both side by side.
 - `orient_sweep.py model.stl --up x,y,z` - contacts and volume for a grid of orientations.
 - `run_models.py name=path[:lift] ...` - one summary line per model.
-- `test_supportgen.py` - 13 synthetic models with known answers. Run it after any change to
+- `test_supportgen.py` - 18 synthetic models with known answers. Run it after any change to
   `supportgen.py`; all must pass.
 - `examples/make_figure.py` - builds `examples/figure.stl`, a slender made-up figure, to try things on (no download).
 - `examples/make_gnome.py` - downloads a CC0 model and builds `examples/gnome.stl`.

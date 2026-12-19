@@ -249,7 +249,7 @@ def main(argv=None):
         N0 = np.array([x['normal'] for x in touch]).reshape(-1, 3) @ R
         vc = float(vis_fn(P0, N0).sum()) if len(P0) else 0.0
         rows.append(dict(c=c, W=W, contacts=s['n_contacts'], vis_contacts=vc, volume=s['volume_total_cm3'], layer=info['max_layer_area'],
-                         load=info['load']['u_max'], load_over=max(0.0, info['load']['u_max'] - sg.Params.load_limit),
+                         load=info['load']['u_max'], load_over=info['load']['excess'],
                          left=s['n_left_out'], lean=math.degrees(math.acos(np.clip(up @ c['d'], -1, 1)))))
     fr = full_rank(rows, w)
     print('rank  lean   up direction            | contacts (on visible faces) | supports | load | left out | height, footprint')

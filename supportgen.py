@@ -56,7 +56,12 @@ class Params:
     tip_len = 2.5           # mm, tip length
     tip_base_d = 1.0        # mm, tip diameter at the branch end
     tip_sink = 0.15         # mm, how far the tip goes into the model
-    branch_d = 1.0          # mm
+    branch_d = 1.0          # mm, branch diameter at the tip end
+    branch_slender = 10.0   # where a branch leaves the trunk it is at least its length / branch_slender thick (it is a
+                            #     beam held at one end: it bends most at the trunk, and a branch twice as long and
+                            #     just as thin gives way eight times as much). On the first print with this tool all
+                            #     branches were 1 mm thick, half of them over 14 mm long, and a piece was lost
+    branch_d_max = 2.0      # mm, limit for that
     branch_angle = 45.0     # deg from horizontal, minimum steepness of a branch
     branch_reach = 20.0     # mm, max horizontal distance trunk -> tip
     trunk_d = 3.0           # mm, trunk diameter at the bottom (minimum)
@@ -74,10 +79,16 @@ class Params:
     clearance = 0.6         # mm, distance kept between structure and model
     brace_d = 1.5           # mm, diagonal braces between neighbouring trunks
     brace_angle = 35.0      # deg from horizontal
-    brace_min_h = 40.0      # mm, only trunks at least this tall are braced
+    brace_min_h = 15.0      # mm, only trunks at least this tall are braced (40 until the first print: a trunk is a
+                            #     pole that stands on one foot, the branches pull at it from the side, and only
+                            #     triangles keep it from swaying)
     brace_span = 45.0       # mm, max distance between braced trunks
-    brace_first = 12.0      # mm, height of the first brace
-    brace_step = 30.0       # mm, vertical spacing of braces
+    brace_first = 8.0       # mm, height of the first brace
+    brace_step = 20.0       # mm, vertical spacing of braces
+    leg_angle = 60.0        # deg from horizontal: a trunk with no neighbour to lean on gets two legs at this angle;
+                            #     a branch too long to be made thick enough (over branch_slender x branch_d_max) gets
+                            #     a prop at this angle from lower down on its trunk
+    leg_min_h = 25.0        # mm, from this trunk height on
     raft_w = 4.0            # mm, width of the flat bars that tie the feet together
     raft_links = 2          # besides the spanning tree, every foot is tied to this many nearest feet
     land_reach = 40.0       # mm, a strut that lands on the model is at most this long
@@ -94,9 +105,19 @@ class Params:
                             #     (a tilting vat peels more gently; lower this once it is measured)
     load_voxel = 0.5        # mm, voxel of the load check
     load_fix = 1            # 1 = add points where the load check finds a tip pulled with more than load_limit; 0 = only report
-    load_limit = 1.5        # accepted pull on the worst tip, in units of area_per_point of layer area. Not measured.
-                            #     ELEGOO SatelLite's default supports reach 0.8 / 3.5 / 11.1 in the same check on three
-                            #     test models; this was 3.0 until the first print with this tool went wrong
+    load_limit = 1.5        # accepted pull on the worst tip of a part that hangs on few tips (up to load_few), in
+                            #     units of area_per_point of layer area. On the first print with this tool (limit 3.0
+                            #     everywhere) a strand of a cloak that hung on 2..4 tips at 2.0..2.5 was lost, strands
+                            #     on 1..4 tips at up to 1.4 came out well
+    load_limit_many = 2.5   # the same for a part that hangs on many tips (load_many or more; in between the limit
+                            #     rises evenly). If one of many tips lets go its neighbours take over, and the part is
+                            #     not as rigid as the check takes it to be. On that first print the base and the body
+                            #     hung on dozens of tips at up to 2.9 and came out well. ELEGOO SatelLite's default
+                            #     supports reach 0.8 / 3.5 / 11.1 in the same check on three test models
+    load_few = 6
+    load_many = 20
+    load_spacing = 1.5      # mm: where a point for the load check finds no room at `radius` from the tips that hold
+                            #     the part (a small piece), it may sit this close to them
     load_rounds = 6         # rounds of adding points where a tip would carry more than it can hold
     load_facing = 0.4       # a point added for the load check sits where the surface normal points down at least this much
     slender_reach = 6.0     # a piece that hangs on its own tips (a blade, a strand printed from its point) may reach
@@ -584,6 +605,19 @@ def _seg_clear(col, a, b, clr, skip_end=1.2, n=40):
     return (col.sdf(p) >= clr).all(1)
 
 
+def _root_d(L, d, P=Params):
+    """Diameter of a branch of length L (array or number) where it leaves the trunk; d = its diameter at the tip end."""
+    return np.minimum(np.maximum(d, np.asarray(L, float) / P.branch_slender), max(d, P.branch_d_max))
+
+
+def _taper_clear(col, a, b, ra, rb, clr, skip_end=1.2, n=24):
+    """Is the cone from a (radius ra) to b (radius rb) at least `clr` away from the model (ignoring the last skip_end mm)?"""
+    ln = float(np.linalg.norm(b - a))
+    t = np.linspace(0, 1, n) * float(np.clip(1 - skip_end / max(ln, 1e-9), 0, 1))
+    p = a[None, :] + (b - a)[None, :] * t[:, None]
+    return bool((col.sdf(p) >= clr + ra + (rb - ra) * t).all())
+
+
 def _feasible(col, C, Cfree, pts, ids, reach, tan, clr):
     """Per candidate trunk: which points (rows of pts, global ids `ids`) a straight branch can reach."""
     out = []
@@ -719,7 +753,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
     n = len(pos)
     if n == 0:
         zero = dict(n_contacts=0, n_trunks=0, n_pillars=0, n_unrouted=0, n_left_out=0, n_left_out_visible=0,
-                    n_left_out_narrow=0, n_left_out_hole=0, n_landed=0, n_pins=0, n_enclosed=0, n_bent=0, n_path=0, n_braces=0, n_tip_fallback=0,
+                    n_left_out_narrow=0, n_left_out_hole=0, n_landed=0, n_pins=0, n_enclosed=0, n_bent=0, n_path=0, n_braces=0, n_legs=0, n_props=0, n_tip_fallback=0,
                     volume_mm3={}, volume_total_cm3=0.0, trunk_heights=[], trunk_d=[], tips_per_trunk=[], path_d=[])
         return dict(prims=[], kinds=[], heads=pos, assign=np.zeros(0, int), trunks=[], stats=zero, landed={})
     down = np.array([0, 0, -1.0])
@@ -792,7 +826,9 @@ def build_structure(V, F, contacts, P=Params, log=print):
                         continue
                     q = heads[idx[m]] - np.array([0, 0, dv])
                     bl = np.linalg.norm(q - np.c_[np.repeat(C[ci][None], k, 0), zz[m]], axis=1) + dv
-                    cost = Ab * bl.sum() + (0 if ci in chosen else At * zz[m].max() + foot)
+                    dr = _root_d(bl - dv, bd, P)        # branches are thicker at the trunk the longer they are
+                    cost = (math.pi / 12 * (bl - dv) * (dr * dr + dr * bd + bd * bd)).sum() + Ab * dv * k \
+                        + (0 if ci in chosen else At * zz[m].max() + foot)
                     if best is None or k / cost > best[0]:
                         best = (k / cost, ci)
                 if best is None:
@@ -948,6 +984,8 @@ def build_structure(V, F, contacts, P=Params, log=print):
         td = contacts[j].get('tip_d', P.island_tip_d if contacts[j]['kind'] == 'island' else P.tip_d)
         add(pos[j] - tipdir[j] * P.tip_sink, heads[j], td / 2, max(P.tip_base_d, td) / 2, 'tips')
     trunks = []
+    n_props = 0
+    tanl = math.tan(math.radians(P.leg_angle))
     for ti, t in tinfo.items():
         ci, js, H, dt = t['ci'], t['js'], t['H'], t['d']
         df = dt + (P.foot_d - P.trunk_d)
@@ -958,7 +996,21 @@ def build_structure(V, F, contacts, P=Params, log=print):
             q = bend[j] if j in bend else heads[j] - np.array([0, 0, dv])
             if dv > 0 or j in bend:
                 add(q, heads[j], b / 2, b / 2, 'branches')
-            add((x, y, z), q, b / 2, b / 2, 'branches')
+            root = np.array([x, y, z], float)
+            dr = float(_root_d(np.linalg.norm(q - root), b, P))
+            while dr > b and not _taper_clear(col, root, q, dr / 2, b / 2, P.clearance):
+                dr = max(b, dr - 0.25)                  # no room for the thick end: as thick as fits
+            add(root, q, dr / 2, b / 2, 'branches')
+            # too long to be made thick enough: a prop from lower down on the trunk makes a triangle of it
+            if np.linalg.norm(q - root) > P.branch_slender * P.branch_d_max:
+                for fr in (0.6, 0.5, 0.75):
+                    pm = root + fr * (q - root)
+                    zb = max(P.pad_h + fh + 1.0, pm[2] - np.linalg.norm(pm[:2] - root[:2]) * tanl)
+                    p0 = np.array([x, y, zb])
+                    if zb <= z - 3.0 and _seg_clear(col, p0[None], pm[None], P.clearance + P.brace_d / 2, skip_end=0.0)[0]:
+                        add(p0, pm, P.brace_d / 2, P.brace_d / 2, 'braces')
+                        n_props += 1
+                        break
         add((x, y, P.pad_h), (x, y, P.pad_h + fh), df / 2, dt / 2, 'trunks')
         add((x, y, P.pad_h + fh), (x, y, H + 0.3), dt / 2, min(dt, P.trunk_top_d) / 2, 'trunks')
         add((x, y, 0), (x, y, P.pad_h), df / 2 + 1.0 - P.pad_lip, df / 2 + 1.0, 'pads')
@@ -988,11 +1040,13 @@ def build_structure(V, F, contacts, P=Params, log=print):
             neck = end - dirv * min(1.5, L / 2)
             add(heads[j], neck, P.land_d / 2, P.land_d / 2, 'landed')
             add(neck, end + dirv * P.tip_sink, P.land_d / 2, P.land_tip_d / 2, 'landed')
-    # --- diagonal braces between neighbouring tall trunks (each one grows out of a trunk, so it needs no support)
+    # --- diagonal braces between neighbouring trunks (each one grows out of a trunk, so it needs no support).
+    #     A trunk alone is a pole on one foot and the branches pull at it from the side; braces make triangles of them
     n_braces = 0
     tk = [t for t in trunks if t['height'] >= P.brace_min_h]
     tanb = math.tan(math.radians(P.brace_angle))
     done = set()
+    braced = np.zeros(len(tk), bool)
     for ia, ta in enumerate(tk):
         dist = [(float(np.linalg.norm(ta['xy'] - tb['xy'])), ib) for ib, tb in enumerate(tk) if ib != ia]
         for dxy, ib in sorted(dist)[:2]:
@@ -1001,17 +1055,42 @@ def build_structure(V, F, contacts, P=Params, log=print):
             done.add((min(ia, ib), max(ia, ib)))
             tb = tk[ib]
             z, flip = P.brace_first, False
-            while True:
-                lo_t, hi_t = (tb, ta) if flip else (ta, tb)
-                z1 = z + dxy * tanb
-                if z > lo_t['height'] - 3 or z1 > hi_t['height'] - 3:
-                    break
-                p0 = np.array([lo_t['xy'][0], lo_t['xy'][1], z])
-                p1 = np.array([hi_t['xy'][0], hi_t['xy'][1], z1])
-                if _seg_clear(col, p0[None], p1[None], P.clearance + P.brace_d / 2, skip_end=0.0)[0]:
-                    add(p0, p1, P.brace_d / 2, P.brace_d / 2, 'braces')
-                    n_braces += 1
+            while z <= max(ta['height'], tb['height']) - 3:
+                for lo_t, hi_t in ((tb, ta), (ta, tb)) if flip else ((ta, tb), (tb, ta)):
+                    z1 = z + dxy * tanb
+                    if z > lo_t['height'] - 3 or z1 > hi_t['height'] - 3:
+                        continue
+                    p0 = np.array([lo_t['xy'][0], lo_t['xy'][1], z])
+                    p1 = np.array([hi_t['xy'][0], hi_t['xy'][1], z1])
+                    if _seg_clear(col, p0[None], p1[None], P.clearance + P.brace_d / 2, skip_end=0.0)[0]:
+                        add(p0, p1, P.brace_d / 2, P.brace_d / 2, 'braces')
+                        n_braces += 1
+                        braced[ia] = braced[ib] = True
+                        break
                 z, flip = z + P.brace_step, not flip
+    # a trunk with no neighbour to lean on: two legs from the plate, a tripod
+    n_legs = 0
+    for ia, ta in enumerate(tk):
+        if braced[ia] or ta['height'] < P.leg_min_h:
+            continue
+        zt = min(0.6 * ta['height'], 35.0)
+        got = []
+        for ang in np.arange(12) * (math.pi / 6):
+            dv2 = np.array([math.cos(ang), math.sin(ang)])
+            if any(dv2 @ g > 0.3 for g in got):         # legs point apart (at least about 70 deg between them)
+                continue
+            f = ta['xy'] + dv2 * (zt - P.pad_h) / tanl
+            p0 = np.array([f[0], f[1], P.pad_h])
+            p1 = np.array([ta['xy'][0], ta['xy'][1], zt])
+            if _seg_clear(col, p0[None], p1[None], P.clearance + P.brace_d / 2, skip_end=0.0)[0] \
+                    and col.sdf(p0 + [0, 0, 1.0]) >= P.clearance + P.brace_d / 2 + 1.5:
+                add(p0, p1, P.brace_d / 2, P.brace_d / 2, 'braces')
+                add((f[0], f[1], 0), (f[0], f[1], P.pad_h), P.brace_d / 2 + 1.5 - P.pad_lip, P.brace_d / 2 + 1.5, 'pads')
+                feet.append((f[0], f[1]))
+                got.append(dv2)
+                n_legs += 1
+                if len(got) == 2:
+                    break
     # --- flat bars on the plate tie all feet into one net, so the whole base comes off the plate in one piece
     if len(feet) > 1:
         Fp = np.array(feet)
@@ -1039,7 +1118,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
                  n_unrouted=int((assign == -3).sum()), n_left_out=int(((assign == -6) | (assign == -7) | (assign == -8)).sum()),
                  n_left_out_visible=int((assign == -6).sum()), n_left_out_narrow=int((assign == -7).sum()), n_left_out_hole=int((assign == -8).sum()),
                  n_landed=int((assign == -5).sum()), n_pins=len(pins),
-                 n_enclosed=int(enclosed.sum()), n_bent=len(bend), n_path=len(routes), n_braces=n_braces,
+                 n_enclosed=int(enclosed.sum()), n_bent=len(bend), n_path=len(routes), n_braces=n_braces, n_legs=n_legs, n_props=n_props,
                  n_tip_fallback=int(bad.sum()),
                  volume_mm3={k: round(float(v), 1) for k, v in vol.items()}, volume_total_cm3=round(float(sum(vol.values())) / 1000, 2),
                  trunk_heights=[round(t['height'], 1) for t in trunks], trunk_d=[round(float(t['d']), 1) for t in trunks],
@@ -1253,6 +1332,15 @@ class _UF:
         return a
 
 
+def _load_limit(n, P=Params):
+    """Accepted pull on the worst of the n tips that hold a part, see Params.load_limit."""
+    if n <= P.load_few or P.load_limit_many <= P.load_limit:
+        return float(P.load_limit)
+    if n >= P.load_many:
+        return float(P.load_limit_many)
+    return P.load_limit + (P.load_limit_many - P.load_limit) * (n - P.load_few) / (P.load_many - P.load_few)
+
+
 def _tip_share(xy, C, Fz, R):
     """Peel force Fz pulling at C, shared by tips at xy (n,2) glued to a rigid part.
 
@@ -1269,13 +1357,14 @@ def _tip_share(xy, C, Fz, R):
 def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print):
     """Layer by layer: the peel force on the newest layer of every part that hangs on supports, shared by
     the tips that already hold that part (rigid part, see _tip_share). Where a tip would have to hold more
-    than area_per_point of layer area, and fix is set, a new point is placed on the underside of that part,
-    as close as possible to where the force pulls.
+    than the limit for a part on that many tips (_load_limit), and fix is set, a new point is placed on the
+    underside of that part, as close as possible to where the force pulls.
 
     Every tip is taken to hold the part over a disc of `radius` (the same reach the contact points are placed
     with). Parts that hang on no tip at this voxel size are skipped (the independent island check covers them).
 
-    Returns dict(u_max, at, layers_over, new) where u = pull on the worst tip / what it can hold."""
+    Returns dict(u_max, limit, tips, excess, at, layers_over, new): u = pull on a tip in units of area_per_point,
+    reported for the part and layer where u / limit is largest; excess = how far u is over the limit there."""
     h = P.load_voxel
     vox = voxelize(V, F, h, shift=(0.37, 0.41, 0.5))
     nx, ny, nz = vox.shape
@@ -1293,6 +1382,7 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
     pending = []
     new = []
     u_max, at, over = 0.0, None, 0
+    r_max, lim_at, n_at = 0.0, float(P.load_limit), 0
     s_max, s_at = 0.0, None
     no_tip = {}                                     # root -> [z first, z last, layers, largest layer area, x, y]
     lab_prev = None
@@ -1403,6 +1493,7 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
                 solo = not uf.joined[rt]
                 width = max(h, A / math.hypot(x1 - x0 + h, y1 - y0 + h))
                 s = 0.0
+                lim = float(P.load_limit)
                 for _ in range(6 if fix else 1):
                     ts = by_root.get(rt, [])
                     if not ts:
@@ -1425,34 +1516,43 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
                     f = _tip_share(xy, C, A * P.peel_factor, P.radius)
                     u = float(f.max()) / capacity
                     worst = xy[int(f.argmax())]
+                    lim = _load_limit(len(ts), P)
                     s = math.sqrt(float(((xy - C) ** 2).sum(1).min())) / (P.slender_reach * width) if solo else 0.0
-                    if (u <= P.load_limit and s <= 1.0) or not fix:
+                    if (u <= lim and s <= 1.0) or not fix:
                         break
                     # a new point on the underside of this part, as close as possible to where the force pulls
-                    cand = np.array([c for c in uf.under[rt] if c[2] < k], float).reshape(-1, 3)
+                    # (the underside of this very layer counts: a nearly level patch shows up whole within one layer
+                    #  of this check, and a tip under it holds it from its first printed layer on)
+                    cand = np.array(uf.under[rt], float).reshape(-1, 3)
                     if not len(cand):
                         break
                     cw = (cand + vox.lo) * h - vox.shift
-                    ok = np.ones(len(cw), bool)
-                    for q in [tip_xy[t] for t in ts]:
-                        ok &= ((cw[:, :2] - q) ** 2).sum(1) > P.radius ** 2
+                    far = np.ones(len(cw), bool)
                     for q in avoid:
-                        ok &= ((cw - q) ** 2).sum(1) > P.radius ** 2
-                    order = np.flatnonzero(ok)[np.argsort(((cw[ok, :2] - C) ** 2).sum(1))]
-                    # among the nearest candidates that face down, take the one that unloads the worst tip most
+                        far &= ((cw - q) ** 2).sum(1) > P.radius ** 2
+                    d2 = np.full(len(cw), np.inf)           # distance to the nearest tip that holds this part
+                    for q in [tip_xy[t] for t in ts]:
+                        d2 = np.minimum(d2, ((cw[:, :2] - q) ** 2).sum(1))
+                    # among the nearest candidates that face down, take the one that unloads the worst tip most.
+                    # On a small piece every spot can be closer than `radius` to a tip: then closer spots are taken
                     best = None
-                    for ci in order[:60]:
-                        i, j, kc = cand[ci].astype(int)
-                        b3 = vox.block(i, j, kc)
-                        g = np.array([b3[2, 1, 1] - b3[0, 1, 1], b3[1, 2, 1] - b3[1, 0, 1], b3[1, 1, 2] - b3[1, 1, 0]], float)
-                        gl = np.linalg.norm(g)
-                        if gl < 1e-9 or g[2] / gl > -P.load_facing:
-                            continue
-                        nrm = g / gl
-                        pos = vox.world((i, j, kc)) - float(b3[1, 1, 1]) * nrm
-                        f2 = _tip_share(np.vstack([xy, pos[:2]]), C, A * P.peel_factor, P.radius)
-                        if best is None or f2.max() < best[0]:
-                            best = (float(f2.max()), pos, nrm)
+                    for gap in (P.radius, P.load_spacing) if P.load_spacing < P.radius else (P.radius,):
+                        ok = far & (d2 > gap * gap)
+                        order = np.flatnonzero(ok)[np.argsort(((cw[ok, :2] - C) ** 2).sum(1))]
+                        for ci in order[:60]:
+                            i, j, kc = cand[ci].astype(int)
+                            b3 = vox.block(i, j, kc)
+                            g = np.array([b3[2, 1, 1] - b3[0, 1, 1], b3[1, 2, 1] - b3[1, 0, 1], b3[1, 1, 2] - b3[1, 1, 0]], float)
+                            gl = np.linalg.norm(g)
+                            if gl < 1e-9 or g[2] / gl > -P.load_facing:
+                                continue
+                            nrm = g / gl
+                            pos = vox.world((i, j, kc)) - float(b3[1, 1, 1]) * nrm
+                            f2 = _tip_share(np.vstack([xy, pos[:2]]), C, A * P.peel_factor, P.radius)
+                            if best is None or f2.max() < best[0]:
+                                best = (float(f2.max()), pos, nrm)
+                        if best is not None:
+                            break
                     placed = best is not None
                     if placed:
                         _, pos, nrm = best
@@ -1462,21 +1562,22 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
                         tip_run[t] = rt
                         tip_xy[t] = pos[:2]
                         by_root.setdefault(rt, []).append(t)
-                        new.append(dict(pos=pos, normal=nrm, kind='load', why='pull' if u > P.load_limit else 'reach'))
+                        new.append(dict(pos=pos, normal=nrm, kind='load', why='pull' if u > lim else 'reach'))
                     if not placed:
                         break
-                if u > P.load_limit:
+                if u > lim:
                     over += 1
                 if s > s_max:
                     s_max, s_at = s, [round(float(C[0]), 1), round(float(C[1]), 1), round(float(zw), 1)]
-                if u > u_max:
-                    u_max, at = u, [round(float(worst[0]), 1), round(float(worst[1]), 1), round(float(zw), 1)]
+                if u / lim > r_max:
+                    r_max, u_max, lim_at, n_at = u / lim, u, lim, len(by_root.get(rt, []))
+                    at = [round(float(worst[0]), 1), round(float(worst[1]), 1), round(float(zw), 1)]
             lab_prev = lab
     blind = [dict(at=[round(e[4], 1), round(e[5], 1), round(e[0], 1)], height=round(e[2] * h, 1), area=round(e[3], 1))
              for e in no_tip.values() if e[2] * h >= P.load_blind_h]
     blind.sort(key=lambda g: -g['height'])
-    return dict(u_max=u_max, at=at, layers_over=over, new=new, limit=P.load_limit, fix=int(P.load_fix), blind=blind,
-                reach_max=s_max, reach_at=s_at)
+    return dict(u_max=u_max, at=at, layers_over=over, new=new, limit=lim_at, tips=n_at, excess=max(0.0, u_max - lim_at),
+                fix=int(P.load_fix), blind=blind, reach_max=s_max, reach_at=s_at)
 
 
 # ----------------------------------------------------------- walls
@@ -1660,7 +1761,8 @@ def generate(V, F, P=Params, log=print, avoid=None, rib_mask=None, islands=True)
         lc = load_check(V, F, contacts, st['assign'], P, np.concatenate([avoid, lost_load]), fix=True, log=log)
         if not lc['new']:
             break
-        log('  load check: a tip would hold %.0f%% of what it can, %d point(s) added' % (100 * lc['u_max'], len(lc['new'])))
+        log('  load check: worst tip at %.1f (%.1f allowed for a part on %d tips), %d point(s) added'
+            % (lc['u_max'], lc['limit'], lc['tips'], len(lc['new'])))
         points = points + lc['new']
         contacts, st = _build(V, F, points, P, log, rib_mask)
         lost = [c['pos'] for c, a in zip(contacts, st['assign']) if c['kind'] == 'load' and a in NO_SUPPORT]
@@ -1768,7 +1870,7 @@ def generate_visible(V, F, P=Params, vis=None, log=print, rounds=6, islands=True
         if vis is None:
             return contacts, info, st
         bad = _on_visible(contacts, info, st, vis, P)
-        score = (info['force_deficit'], round(max(info['load']['u_max'] - P.load_limit, 0.0), 1), len(bad))
+        score = (info['force_deficit'], round(info['load']['excess'], 1), len(bad))
         if best is None or score < best[0]:         # holding first, looks second
             best = (score, contacts, info, st)
         if not len(bad):
@@ -1940,7 +2042,8 @@ def report(info, st):
     s = st['stats']
     v = s['volume_mm3']
     lines = ['contact points      %d  (islands %d, added for the peel force %d)' % (s['n_contacts'], info['n_islands'], info['n_force']),
-             'structure           %d trunks, %d single pillars, %d braces' % (s['n_trunks'], s['n_pillars'], s['n_braces'])
+             'structure           %d trunks, %d single pillars, %d braces, %d legs, %d props under long branches' % (
+                 s['n_trunks'], s['n_pillars'], s['n_braces'], s.get('n_legs', 0), s.get('n_props', 0))
              + (', %d walls with %d teeth (instead of %d single points)' % (s['n_walls'], s['n_teeth'], s['n_replaced']) if s.get('n_walls') else ''),
              'standing on model   %d' % s['n_landed'],
              'left out            %d  (gap too narrow %d, deep in a hole %d, only visible landing spots %d)' % (
@@ -1948,9 +2051,11 @@ def report(info, st):
              'without a route     %d' % s['n_unrouted'],
              'support volume      %.1f cm3  (%s)' % (s['volume_total_cm3'], ', '.join('%s %.1f' % (k, x / 1000) for k, x in v.items() if x)),
              'largest layer       %.0f mm2,  points missing for the peel force: %d' % (info['max_layer_area'], info['force_deficit']),
-             'load check          worst tip pulled with %.1f x area_per_point%s, %d layer(s) over %.1f, %d point(s) added%s' % (
-                 info['load']['u_max'], ' at %s' % info['load']['at'] if info['load']['at'] else '', info['load']['layers_over'],
-                 info['load']['limit'], info.get('n_load', 0), '' if info['load']['fix'] else ' (report only)'),
+             'load check          worst tip pulled with %.1f x area_per_point%s (%.1f allowed for a part on %d tips), '
+             '%d layer(s) over the limit, %d point(s) added%s' % (
+                 info['load']['u_max'], ' at %s' % info['load']['at'] if info['load']['at'] else '', info['load']['limit'],
+                 info['load'].get('tips', 0), info['load']['layers_over'], info.get('n_load', 0),
+                 '' if info['load']['fix'] else ' (report only)'),
              'check of the result %d island(s) left in model + supports' % len(info.get('islands_left', []))]
     if info['load'].get('reach_max', 0) > 0:
         lines.insert(-1, 'slender pieces      reach past the nearest tip up to %.1f x the allowed %.0f x thickness%s, %d point(s) added for it' % (
@@ -2048,7 +2153,7 @@ def main(argv=None):
             vis_c = (lambda R, off: lambda p, n: vis0((np.asarray(p) - off) @ R, np.asarray(n) @ R))(R, off)
             s_ = res[2]['stats']
             runs.append(dict(W=W, R=R, off=off, vis=vis_c, res=res, contacts=s_['n_contacts'], vis_contacts=res[1].get('on_visible', 0),
-                             volume=s_['volume_total_cm3'], layer=res[1]['max_layer_area'], load_over=max(0.0, res[1]['load']['u_max'] - P.load_limit)))
+                             volume=s_['volume_total_cm3'], layer=res[1]['max_layer_area'], load_over=res[1]['load']['excess']))
             print('  candidate lean %.0f deg: %d contacts, %d on visible surfaces, %.1f cm3, largest layer %.0f mm2, load %.1f' % (
                 math.degrees(math.acos(np.clip(R[2] @ (up / np.linalg.norm(up)), -1, 1))), s_['n_contacts'],
                 res[1].get('on_visible', 0), s_['volume_total_cm3'], res[1]['max_layer_area'], res[1]['load']['u_max']))

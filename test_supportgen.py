@@ -327,7 +327,7 @@ def lever():
     u0 = r0.info['load']['u_max']
     expect(u0 > 1.5, 'tilted plate held at its lower edge: expected a lever (load > 1.5), got %.2f' % u0, bad)
     expect(r0.info['n_load'] == 0, 'report only: no points may be added', bad)
-    Pf = type('P', (sg.Params,), dict(load_fix=1, load_limit=1.0))
+    Pf = type('P', (sg.Params,), dict(load_fix=1, load_limit=1.0, load_limit_many=1.0))
     r1 = Result(V, F, 5, Pf)
     bad += ['fix: ' + b for b in r1.common()]
     u1 = r1.info['load']['u_max']
@@ -339,8 +339,9 @@ def lever():
     expect(len(under) == 0 or (under[:, 2] <= -sg.Params.load_facing + 1e-6).all(), 'points added for the load must face down', bad)
     expect(len(under) == 0 or (under @ -n > 0.8).mean() >= 0.8, 'most points added for the load must sit on the underside', bad)
     rd = Result(V, F, 5)
-    expect(rd.info['load']['u_max'] <= sg.Params.load_limit * 1.05, 'default settings: worst tip at %.2f, limit %.1f'
-           % (rd.info['load']['u_max'], sg.Params.load_limit), bad)
+    ld = rd.info['load']
+    expect(ld['u_max'] <= ld['limit'] * 1.05, 'default settings: worst tip at %.2f, limit %.2f for a part on %d tips'
+           % (ld['u_max'], ld['limit'], ld['tips']), bad)
     f = _solid((-12, -12, -2), (12, 12, 4))
     f.add(f.box((-10, -10, 0), (10, 10, 2)))
     rf = Result(*f.mesh(), 5)
@@ -365,6 +366,73 @@ def blade():
     expect(len(on) >= 3, 'expected at least 3 contacts along the blade, got %d' % len(on), bad)
     expect(len(on) == 0 or on[:, 2].max() - on[:, 2].min() > 12, 'contacts should be spread along the blade, not only at its tip', bad)
     r.note = '%d contacts along the blade (%d added for the load)' % (len(on), r.info['n_load'])
+    return r, bad
+
+
+@test
+def strand():
+    """A small piece with a flat underside that hangs in the air and joins the body only at its upper end (a strand
+    of a cloak on a figure that leans back): the layers grow fast while only a few tips hold it. On the first print
+    with this tool such a strand was lost at a load of 2.0..2.5 on 2..4 tips, strands at up to 1.4 came out well.
+    A part on few tips has its own, lower limit, and where the piece is too small to keep `radius` between the
+    points, points for the load may sit closer together."""
+    s = _solid((-8, -8, -1), (22, 8, 48))
+    s.add(s.box((-5, -5, 0), (5, 5, 45)))
+    f = _solid((-8, -8, -1), (22, 8, 48))
+    a = math.radians(3)
+    n = np.array([math.sin(a), 0, math.cos(a)])            # the flat underside rises towards the column
+    f.add(f.capsule((19, 0, 20.0), (8, 0, 23.5), 0.5, 4.5))  # a hull: pointed at the low end, round and wide at the other
+    f.keep(f.half_space(-n, -n @ [19, 0, 19.6]))             # with a flat keel
+    s.add(f.d).add(s.capsule((8, 0, 23.5), (4, 0, 34), 3.0))
+    V, F = s.mesh()
+    # few points to begin with, and a strict limit: the piece is so small that no spot on it is `radius` away from a tip
+    far = type('P', (sg.Params,), dict(radius=4.0, load_limit=1.0, load_limit_many=1.0, load_spacing=4.0))
+    r0 = Result(V, F, 0, far)
+    bad = ['points only at `radius` from the tips: ' + b for b in r0.common()]
+    l0 = r0.info['load']
+    near = type('P', (far,), dict(load_spacing=sg.Params.load_spacing))
+    r = Result(V, F, 0, near)
+    bad += r.common()
+    ld = r.info['load']
+    expect(l0['excess'] > 0.2, 'expected the piece to stay overloaded when points must keep `radius` from the tips, got %.2f (limit %.2f)'
+           % (l0['u_max'], l0['limit']), bad)
+    expect(ld['excess'] <= 0.1, 'worst tip at %.2f, %.2f allowed for a part on %d tips' % (ld['u_max'], ld['limit'], ld['tips']), bad)
+    rd = Result(V, F, 0)
+    bad += ['default settings: ' + b for b in rd.common()]
+    dd = rd.info['load']
+    expect(dd['excess'] <= 0.1, 'default settings: worst tip at %.2f, %.2f allowed for a part on %d tips' % (dd['u_max'], dd['limit'], dd['tips']), bad)
+    few, many = sg._load_limit(sg.Params.load_few), sg._load_limit(sg.Params.load_many)
+    mid = sg._load_limit((sg.Params.load_few + sg.Params.load_many) // 2)
+    expect(few == sg.Params.load_limit and many == sg.Params.load_limit_many and few < mid < many,
+           'limit by number of tips: %.2f / %.2f / %.2f' % (few, mid, many), bad)
+    r.note = 'points at `radius` only: load %.2f on %d tips (limit %.1f); closer points allowed: %.2f on %d tips; default settings: %.2f (%.2f allowed on %d tips)' % (
+        l0['u_max'], l0['tips'], l0['limit'], ld['u_max'], ld['tips'], dd['u_max'], dd['limit'], dd['tips'])
+    return r, bad
+
+
+@test
+def frame():
+    """A wide top on a thin stem, 40 mm above the plate: tall trunks with branches. A branch is a beam held at one
+    end, so a long one must be thicker where it leaves the trunk; a trunk is a pole on one foot, so it must be
+    tied to a neighbour by a brace or stand on legs."""
+    s = _solid((-20, -20, -1), (20, 20, 46))
+    s.add(s.cyl_z((0, 0), 5, 0, 3)).add(s.cyl_z((0, 0), 2.5, 0, 42)).add(s.cyl_z((0, 0), 17, 40, 43))
+    r = Result(*s.mesh(), lift=0)
+    bad = r.common()
+    br = [(float(np.linalg.norm(p1 - p0)), 2 * r0, 2 * r1) for (p0, p1, r0, r1), k in zip(r.st['prims'], r.st['kinds']) if k == 'branches']
+    lng = [b for b in br if b[0] > 12]
+    expect(all(b[1] >= P.branch_d - 1e-6 for b in br), 'a branch is thinner than branch_d', bad)
+    thick = [b for b in lng if b[1] >= min(b[0] / P.branch_slender, P.branch_d_max) - 0.26]
+    expect(not lng or len(thick) >= 0.8 * len(lng), 'only %d of %d branches over 12 mm are thick at the trunk' % (len(thick), len(lng)), bad)
+    ends = np.array([p[:2] for (p0, p1, r0, r1), k in zip(r.st['prims'], r.st['kinds']) if k == 'braces' for p in (p0, p1)]).reshape(-1, 2)
+    tall = [t for t in r.st['trunks'] if t['height'] >= max(P.brace_min_h, P.leg_min_h)]
+    loose = [t for t in tall if not len(ends) or np.linalg.norm(ends - t['xy'], axis=1).min() > 1e-6]
+    expect(len(tall) > 0, 'expected tall trunks under the top', bad)
+    expect(not loose, '%d of %d tall trunks have neither a brace nor a leg' % (len(loose), len(tall)), bad)
+    over = [b for b in br if b[0] > P.branch_slender * P.branch_d_max]
+    expect(r.s['n_props'] >= 0.8 * len(over), 'only %d props for %d branches too long to be thick enough' % (r.s['n_props'], len(over)), bad)
+    r.note = '%d branches (%d over 12 mm, thickest %.1f mm at the trunk; %d too long, %d props), %d tall trunks, %d braces, %d legs' % (
+        len(br), len(lng), max([b[1] for b in br], default=0), len(over), r.s['n_props'], len(tall), r.s['n_braces'], r.s.get('n_legs', 0))
     return r, bad
 
 

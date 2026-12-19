@@ -59,7 +59,10 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
 2. **Structure** — every contact gets a thin tip (0.4 mm at the model; 0.6 mm for the point that
    holds an island, because a whole piece of the model starts on it).
    - Tips are joined by branches (45° or steeper) to tapered vertical **trunks** standing on the plate;
-     low tips get their own pillar. Tall trunks are braced, all feet are tied together by flat bars.
+     low tips get their own pillar. A branch is a beam held at one end, and the longer it is the more it gives way: where it leaves the trunk it is
+     at least its length / 10 thick (2 mm at most), at the tip end it stays 1 mm; one that is too long for that
+     (over 20 mm) gets a prop from lower down on the trunk, a triangle. Trunks from 15 mm up are braced to their
+     neighbours, a trunk with no neighbour gets two legs from the plate; all feet are tied together by flat bars.
    - A tip that cannot reach the plate is routed around the model.
    - As a last resort a short strut stands **on the model**, but only on a well hidden spot.
    - Points in a gap too narrow to cut a support out again, deep in a hole, or whose only landing spots
@@ -74,13 +77,16 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
      faces nobody sees (the bottom of a base); `generate(..., rib_mask=...)` limits it to such spots.
 3. **Load check (lever)** — the peel force pulls where the newest layer is. Every part that hangs on supports
    is treated as rigid and the force is shared by the tips that already hold it; a tip far from where the
-   force pulls gets more (a lever). Where the worst tip would hold more than `load_limit` (1.5) times what
-   `area_per_point` of layer area pulls, a point is added on the underside of that part, at the spot that
-   unloads the worst tip most. A plate standing at 60° held at its lower edge goes from 20.7 to 1.4 with 48
-   more points. The limit is **not measured**: ELEGOO SatelLite's default supports reach 0.8 / 3.5 / 11.1 in the
-   same check on three test models. The limit was 3.0 until the first print with this tool went wrong; it stays
-   at 1.5 until a few prints have come out well. `--set load_fix=0`
-   only reports.
+   force pulls gets more (a lever). Where the worst tip would hold more than the limit (in units of what
+   `area_per_point` of layer area pulls), a point is added on the underside of that part, at the spot that
+   unloads the worst tip most; on a small piece with no spot `radius` away from its tips the point may sit as
+   close as `load_spacing` (1.5 mm). The limit depends on how many tips hold the part: `load_limit` (1.5) up to
+   `load_few` (6) tips, `load_limit_many` (2.5) from `load_many` (20) tips, rising evenly in between. If one of
+   few tips lets go the piece is lost; among many, its neighbours take over. All of this rests on one print
+   (with a limit of 3.0 everywhere): a strand of a cloak on 2..4 tips at a load of 2.0..2.5 was lost, strands on
+   1..4 tips at up to 1.4 came out well, and so did the base and the body on dozens of tips at up to 2.9.
+   ELEGOO SatelLite's default supports reach 0.8 / 3.5 / 11.1 in the same check on three test models.
+   `--set load_fix=0` only reports.
 4. **Check of the result** — model + supports are cut into 0.1 mm layers once more by a separate pass that
    shares nothing with step 1: whatever would still be printed in mid-air gets a support of its own, and the
    report says how many islands are left (`check_islands.py` runs the same check on any STL).
@@ -181,7 +187,7 @@ $PY compare_satellite.py export.stl --view out/compare      # viewer shows both 
 | `orient_sweep.py` | run the algorithm for a grid of orientations (turn × lean) and list contacts / volume |
 | `run_models.py` | one summary line per model for a list of STL files |
 | `check_islands.py` | independent check of any model + supports STL: lists what would be printed in mid-air |
-| `test_supportgen.py` | 13 synthetic models with known answers; run it after every change |
+| `test_supportgen.py` | 18 synthetic models with known answers; run it after every change |
 | `solids.py` | builds the test solids from boxes, cylinders, spheres |
 
 ## Use as a skill
@@ -205,7 +211,10 @@ All in `class Params` at the top of `supportgen.py`. The ones that matter most:
 | `area_per_point` | 11.1 mm² | layer area one contact can hold against the peel force |
 | `tip_d` | 0.4 mm | contact diameter |
 | `island_tip_d` | 0.6 mm | contact diameter of the point that holds an island |
-| `load_limit` | 1.5 | accepted pull on the worst tip, in units of `area_per_point` |
+| `load_limit` / `load_limit_many` | 1.5 / 2.5 | accepted pull on the worst tip, in units of `area_per_point`: for a part on up to 6 / at least 20 tips |
+| `load_spacing` | 1.5 mm | how close to a tip a point added for the load may sit on a small piece |
+| `branch_slender` / `branch_d_max` | 10 / 2 mm | a branch is at least length / 10 thick where it leaves the trunk, 2 mm at most |
+| `brace_min_h` | 15 mm | trunks from this height on are braced (or get legs) |
 | `slender_reach` | 6 | how many times its thickness a piece hanging on its own tips may reach past its nearest tip |
 | `trunk_d` / `trunk_top_d` | 3 / 2 mm | trunk diameter at the bottom / top |
 | `gap_min` | 4 mm | gaps narrower than this get no removable supports |
@@ -220,7 +229,7 @@ has been measured on a specific printer or resin. They need a calibration print.
 $PY test_supportgen.py
 ```
 
-Thirteen models built from simple shapes: a cube on the plate needs nothing, a 1 mm ledge needs
+Eighteen models built from simple shapes: a cube on the plate needs nothing, a 1 mm ledge needs
 nothing but a 6 mm shelf does, a pin hanging in mid-air must be held, supports inside a closed box
 must stand on its floor and not leave through the drain hole, and so on. Every test also checks
 that nothing touches the model, nothing is left without a route, every island is held and the

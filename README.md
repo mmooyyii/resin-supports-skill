@@ -114,7 +114,7 @@ These are geometric comparisons only. Whether the smaller number of points holds
 
 ## Requirements
 
-Python 3 with `numpy` and `pyopenvdb`. Both ship with Blender, so the easiest way is Blender's
+Python 3 with `numpy` and `pyopenvdb`; `manifold3d` is optional and gives a smoother `--solid` file. Both ship with Blender, so the easiest way is Blender's
 bundled Python (tested with Blender 5.2 on macOS):
 
 ```sh

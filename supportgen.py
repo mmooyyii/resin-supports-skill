@@ -258,7 +258,7 @@ def shell_labels(F, nv):
     return lab[F[:, 0]]
 
 
-def solid_union(V, F, voxel=0.06, adaptivity=0.3):
+def solid_union(V, F, voxel=0.06, simplify=0.004):
     """Model and supports as ONE closed shell, for the slicer.
 
     The supports are separate sticks that run through each other and into the model. A slicer that repairs such a
@@ -266,15 +266,28 @@ def solid_union(V, F, voxel=0.06, adaptivity=0.3):
     which supports were reported as islands). Here everything is turned into a signed distance on a grid of
     `voxel` mm and meshed again: one surface, nothing crossing. Details smaller than `voxel` are rounded off.
 
+    The grid is meshed at full resolution and then reduced with manifold3d, moving the surface by at most about
+    `simplify` mm. The adaptive meshing of OpenVDB is only the fallback without manifold3d: it leaves jagged
+    slivers along grooves and triangles that cross each other, which slicers report as a damaged model.
+
     The result is welded at the precision of an STL file (float32) and cleaned until every edge has exactly two
     faces. Returns (V, F, problems) with problems = number of edges that still do not."""
     g = vdb.FloatGrid.createLevelSetFromPolygons(np.asarray(V, float), triangles=np.asarray(F, np.uint32),
                                                  transform=vdb.createLinearTransform(voxelSize=voxel), halfWidth=3.0)
-    pts, tris, quads = g.convertToPolygons(isovalue=0.0, adaptivity=adaptivity)
+    try:
+        import manifold3d
+    except ImportError:
+        manifold3d = None
+    pts, tris, quads = g.convertToPolygons(isovalue=0.0, adaptivity=0.0 if manifold3d else 0.05)
     F2 = np.concatenate([tris.reshape(-1, 3), quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])[:, ::-1]
     V2, F2, _, _ = largest_shell(np.asarray(pts, float), np.ascontiguousarray(F2).astype(np.int32))
     V2, inv = np.unique(V2.astype(np.float32), axis=0, return_inverse=True)
     F2 = inv.reshape(-1)[F2].astype(np.int64)
+    if manifold3d:
+        M = manifold3d.Manifold(manifold3d.Mesh(V2, F2.astype(np.uint32)))
+        if M.status() == manifold3d.Error.NoError and M.num_tri():
+            q = M.simplify(simplify).to_mesh()
+            V2, F2 = np.array(q.vert_properties)[:, :3].astype(np.float32), np.array(q.tri_verts).astype(np.int64)
     bad = 0
     for _ in range(6):
         F2 = F2[(F2[:, 0] != F2[:, 1]) & (F2[:, 1] != F2[:, 2]) & (F2[:, 0] != F2[:, 2])]

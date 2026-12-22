@@ -94,7 +94,7 @@
 
 ## 运行环境
 
-需要带 `numpy` 和 `pyopenvdb` 的 Python 3。Blender 自带这两个库，所以最简单的办法是用 Blender 自带的 Python
+需要带 `numpy` 和 `pyopenvdb` 的 Python 3；装了 `manifold3d`（可选）时 `--solid` 输出的表面更光滑。Blender 自带这两个库，所以最简单的办法是用 Blender 自带的 Python
 （在 macOS 的 Blender 5.2 上测试过）：
 
 ```sh

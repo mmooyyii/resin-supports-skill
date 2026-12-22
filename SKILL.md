@@ -77,6 +77,11 @@ Report these to the user in plain words, and always point out:
   hand or lower `load_voxel`. This must not be ignored: it is how a figure's sword ended up on a single tip.
 - **slender pieces**: how far a piece that hangs on its own tips reaches sideways past its nearest tip,
   compared with `slender_reach` x its thickness; above 1.0 after the run means a point could not be placed.
+- **pieces that stick out** with a WARNING: a finger, a strand or a blade that may bend and has no room for a point.
+  Give the position; the user can add a support by hand or turn the model.
+- **WARNING suction cup**: a hollow open towards the film (upwards in the slicer) without a hole at its lowest point.
+  It needs a drain hole there or another orientation. **WARNING closed cavity**: needs a hole, or accept it solid.
+- **tips ... run close along the model**: harder to remove there, no danger to the print.
 - In the slicer: put the file on the plate at **Z = 0** and switch automatic lifting off (the file already has
   its own lift and feet). SatelLite lifted an imported file by 3 mm, and then reported the whole foot as one
   island. Then run the slicer's own island detection as a second check.
@@ -104,7 +109,7 @@ Parameters are in `class Params` at the top of `supportgen.py`; override with `-
 | stronger hold | lower `area_per_point` (11.1 mm2 of layer area per contact) |
 | thinner / thicker trunks | `trunk_d` (3), `trunk_top_d` (2) |
 | never stand on the model | `--set land_exposure_max=0` (more points get left out) |
-| more / fewer points along thin leaning pieces | lower / raise `slender_reach` (6 x thickness) |
+| more / fewer points along thin leaning pieces | lower / raise `slender_reach` and `limb_reach` (6 x thickness) |
 
 Do not tune parameters to hit a number the user did not ask for; fewer supports means more risk.
 
@@ -115,7 +120,7 @@ Do not tune parameters to hit a number the user did not ask for; fewer supports 
   supports there and uses "export model and supports"; the viewer then shows both side by side.
 - `orient_sweep.py model.stl --up x,y,z` - contacts and volume for a grid of orientations.
 - `run_models.py name=path[:lift] ...` - one summary line per model.
-- `test_supportgen.py` - 18 synthetic models with known answers. Run it after any change to
+- `test_supportgen.py` - 22 synthetic models with known answers. Run it after any change to
   `supportgen.py`; all must pass.
 - `examples/make_figure.py` - builds `examples/figure.stl`, a slender made-up figure, to try things on (no download).
 - `examples/make_gnome.py` - downloads a CC0 model and builds `examples/gnome.stl`.

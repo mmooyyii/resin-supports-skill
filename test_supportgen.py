@@ -468,6 +468,103 @@ def walls():
     return r, bad
 
 
+def _stands(feet):
+    """A block, or a block on two feet that are printed first and then grow together."""
+    s = _solid((-14, -12, -1), (48, 12, 64))
+    if feet == 2:
+        s.add(s.box((-10, -10, 0), (-4, 10, 8))).add(s.box((4, -10, 0), (10, 10, 8))).add(s.box((-10, -10, 4), (10, 10, 8)))
+    else:
+        s.add(s.box((-10, -10, 0), (10, 10, 8)))
+    return s
+
+
+@test
+def limb():
+    """A thin rod that grows out of a body at 65 and 58 deg: too steep to need points as an overhang, but it bends.
+    It needs points along it whether the body started as one piece or two, hangs on supports or stands on the plate.
+    A short stub, a thick arm and an upright rod need none."""
+    bad, note, last = [], [], None
+    for ang, feet, lift in ((58, 1, 5), (58, 2, 5), (65, 2, 5), (58, 1, 0)):
+        s = _stands(feet)
+        a = math.radians(ang)
+        s.add(s.capsule((0, 0, 7), (50 * math.cos(a), 0, 7 + 50 * math.sin(a)), 0.6))
+        r = Result(*s.mesh(), lift=lift)
+        name = '%d deg, %d feet, lift %d' % (ang, feet, lift)
+        bad += ['%s: %s' % (name, b) for b in r.common()]
+        on = int((r.pos[:, 2] > lift + 9).sum()) if r.n else 0
+        expect(on >= 3, '%s: expected at least 3 points along the rod, got %d' % (name, on), bad)
+        expect(on <= 10, '%s: %d points on one rod are too many' % (name, on), bad)
+        expect(not r.info['load']['limbs'], '%s: still over the limit: %s' % (name, r.info['load']['limbs']), bad)
+        note.append('%s: %d' % (name, on))
+        last = r
+    for name, b, rad in (('upright rod', (0, 0, 50), 0.6), ('short stub', (3, 0, 13), 0.6), ('thick arm', (14, 0, 35), 4.0)):
+        s = _stands(1)
+        s.add(s.capsule((0, 0, 7), b, rad))
+        r = Result(*s.mesh(), lift=0)
+        expect(r.n == 0, '%s: expected no points, got %d' % (name, r.n), bad)
+    last.note = 'points on the rod: ' + ', '.join(note) + '; upright, short or thick: 0'
+    return last, bad
+
+
+@test
+def limb_no_room():
+    """With nowhere to put a point the rod must be reported, not passed over in silence."""
+    s = _stands(2)
+    a = math.radians(65)
+    s.add(s.capsule((0, 0, 7), (50 * math.cos(a), 0, 7 + 50 * math.sin(a)), 0.6))
+    r = Result(*s.mesh(), lift=5, P=type('P', (sg.Params,), dict(load_facing=1.1, limb_facing=1.1)))
+    bad = []
+    expect(len(r.info['load']['limbs']) >= 1, 'the bent rod is not listed', bad)
+    expect('may bend' in sg.report(r.info, r.st), 'the report has no warning', bad)
+    return r, bad
+
+
+@test
+def suction():
+    """An upright bowl sucks on the film, the same bowl with a hole at its lowest point or upside down does not;
+    a cavity with no opening is reported as closed."""
+    bad, got = [], {}
+    for name in ('bowl', 'bowl with hole', 'upside down', 'closed', 'closed with hole'):
+        s = _solid((-14, -14, -1), (14, 14, 18))
+        s.add(s.cyl_z((0, 0), 12, 0, 16))
+        s.cut(s.cyl_z((0, 0), 10, *{'b': (2, 20), 'u': (-5, 14), 'c': (2, 14)}[name[0]]))
+        if 'hole' in name:
+            s.cut(s.cyl_z((0, 0), 1.5, -2, 5))
+        V, F = s.mesh()
+        F = sg.outward(V, F)
+        got[name] = sg.find_hollows(V + [0, 0, 5], F)
+    area = math.pi * 100
+    expect(len(got['bowl'][0]) == 1 and abs(got['bowl'][0][0]['area'] - area) < 0.1 * area, 'bowl: %s' % (got['bowl'],), bad)
+    for name in ('bowl with hole', 'upside down', 'closed with hole'):
+        expect(got[name] == ([], []), '%s: expected nothing, got %s' % (name, got[name]), bad)
+    expect(len(got['closed'][1]) == 1 and abs(got['closed'][1][0] - area * 12) < 0.1 * area * 12, 'closed: %s' % (got['closed'],), bad)
+    s = _solid((-7, -7, -1), (7, 7, 12))
+    s.add(s.cyl_z((0, 0), 5, 0, 10)).cut(s.cyl_z((0, 0), 4.2, 2, 12))
+    r = Result(*s.mesh(), lift=0)
+    expect('WARNING suction cup' in sg.report(r.info, r.st), 'the report has no suction warning', bad)
+    r.note = 'bowl: %d mm2 shut off; closed cavity: %.0f mm3' % (got['bowl'][0][0]['area'] if got['bowl'][0] else 0, sum(got['closed'][1]))
+    return r, bad
+
+
+@test
+def tip_in_corner():
+    """Points on a shelf right beside a wall: a tip must not touch the wall as well."""
+    s = _solid((-6, -10, -1), (14, 10, 30))
+    s.add(s.box((-5, -8, 0), (0, 8, 28))).add(s.box((-5, -8, 20), (10, 8, 28)))
+    r = Result(*s.mesh(), lift=0)
+    bad = r.common()
+    col = sg.Collision(r.V, r.F, 0.25)
+    worst = 9.0
+    for (p0, p1, r0, r1), k in zip(r.st['prims'], r.st['kinds']):
+        if k == 'tips':
+            L = np.linalg.norm(p1 - p0)
+            t = np.arange(1.3, L, 0.1)
+            worst = min(worst, float((col.sdf(p0 + (p1 - p0) * (t / L)[:, None]) - r0 - (r1 - r0) * t / L).min()))
+    expect(worst > 0, 'a tip runs %.2f mm into the model' % -worst, bad)
+    r.note = 'tips stay %.2f mm away from the model beyond their first 1.3 mm' % worst
+    return r, bad
+
+
 @test
 def repeatable():
     """Same input, same output."""

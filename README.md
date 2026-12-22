@@ -19,6 +19,9 @@ with default settings.**
 | contacts on sideways surfaces | 21 | 0 |
 | pull on the worst tip in the load check below (lower is safer) | 11.1 | 2.9 |
 
+The picture and the numbers are from the first version. With the present, more careful defaults the same model gets
+186 contact points and 10.6 cm³, and the worst tip is at 2.5.
+
 <details><summary>Back view, and more views of this tool's result</summary>
 
 ![back](docs/compare-back.png)
@@ -87,7 +90,13 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
    1..4 tips at up to 1.4 came out well, and so did the base and the body on dozens of tips at up to 2.9.
    ELEGOO SatelLite's default supports reach 0.8 / 3.5 / 11.1 in the same check on three test models.
    `--set load_fix=0` only reports.
-4. **Check of the result** — model + supports are cut into 0.1 mm layers once more by a separate pass that
+   A second rule is about bending: every piece that sticks out (a finger, a strand of hair, a sword held in a hand)
+   is followed down to its last tip, also when it grows out of a body that is held well or stands on the plate.
+   Where the pull on its newest layer bends a section below by more than `limb_reach` (6) allows, it gets a point;
+   where none can be placed the report says so. The limit is a guess, not a measurement.
+4. **Hollows** — reported, not solved: a hollow that opens towards the film (a bowl standing upright) with no hole at
+   its lowest point sucks on the film; a cavity with no opening keeps liquid resin inside, and `--solid` fills it.
+5. **Check of the result** — model + supports are cut into 0.1 mm layers once more by a separate pass that
    shares nothing with step 1: whatever would still be printed in mid-air gets a support of its own, and the
    report says how many islands are left (`check_islands.py` runs the same check on any STL).
 
@@ -187,7 +196,7 @@ $PY compare_satellite.py export.stl --view out/compare      # viewer shows both 
 | `orient_sweep.py` | run the algorithm for a grid of orientations (turn × lean) and list contacts / volume |
 | `run_models.py` | one summary line per model for a list of STL files |
 | `check_islands.py` | independent check of any model + supports STL: lists what would be printed in mid-air |
-| `test_supportgen.py` | 18 synthetic models with known answers; run it after every change |
+| `test_supportgen.py` | 22 synthetic models with known answers; run it after every change |
 | `solids.py` | builds the test solids from boxes, cylinders, spheres |
 
 ## Use as a skill
@@ -216,6 +225,7 @@ All in `class Params` at the top of `supportgen.py`. The ones that matter most:
 | `branch_slender` / `branch_d_max` | 10 / 2 mm | a branch is at least length / 10 thick where it leaves the trunk, 2 mm at most |
 | `brace_min_h` | 15 mm | trunks from this height on are braced (or get legs) |
 | `slender_reach` | 6 | how many times its thickness a piece hanging on its own tips may reach past its nearest tip |
+| `limb_reach` | 6 | the same for a piece that grows out of the rest of the part |
 | `trunk_d` / `trunk_top_d` | 3 / 2 mm | trunk diameter at the bottom / top |
 | `gap_min` | 4 mm | gaps narrower than this get no removable supports |
 | `land_exposure_max` | 0.25 | how hidden a spot must be before a strut may stand on it |
@@ -229,7 +239,7 @@ has been measured on a specific printer or resin. They need a calibration print.
 $PY test_supportgen.py
 ```
 
-Eighteen models built from simple shapes: a cube on the plate needs nothing, a 1 mm ledge needs
+Twenty-two models built from simple shapes: a cube on the plate needs nothing, a 1 mm ledge needs
 nothing but a 6 mm shelf does, a pin hanging in mid-air must be held, supports inside a closed box
 must stand on its floor and not leave through the drain hole, and so on. Every test also checks
 that nothing touches the model, nothing is left without a route, every island is held and the

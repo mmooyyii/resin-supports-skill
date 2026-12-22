@@ -130,6 +130,15 @@ class Params:
                             #     gets another point. Not measured: bending grows with (reach / thickness)^3, and with
                             #     guessed values for the peel pressure and the stiffness of fresh resin 5..8 keeps the
                             #     sag at a few percent of the thickness
+    limb_reach = 6.0        # the same for a piece that grows out of the rest of the part (a finger, a strand of hair, a
+                            #     sword held in a hand): the peel force on its newest layer bends every section below it,
+                            #     down to the last tip. Compared with slender_reach on a rod it comes out the same
+    limb_facing = 0.2       # a point for that may sit on a steeper surface than load_facing allows
+    limb_min_area = 0.75    # mm2, layers of a piece smaller than this are not judged (3 voxels of the load check)
+    suction_min = 50.0      # mm2: a hollow that is shut off from the outside while it is printed and at least this big in
+                            #     one layer is reported: it sticks to the film like a suction cup. Not measured
+    suction_min_h = 1.0     # mm, and over at least this height
+    cavity_min = 5.0        # mm3: closed cavities from this size on are reported
     load_blind_h = 1.5      # mm: a part that grows this high while the load check finds no tip holding it is reported
     ribs = 0                # 1 = where many points sit close together on a downward face, use thin walls with a row of
                             #     teeth instead of single tips (generate() can limit this to some spots with rib_mask)
@@ -758,7 +767,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
     n = len(pos)
     if n == 0:
         zero = dict(n_contacts=0, n_trunks=0, n_pillars=0, n_unrouted=0, n_left_out=0, n_left_out_visible=0,
-                    n_left_out_narrow=0, n_left_out_hole=0, n_landed=0, n_pins=0, n_enclosed=0, n_bent=0, n_path=0, n_braces=0, n_legs=0, n_props=0, n_tip_fallback=0,
+                    n_left_out_narrow=0, n_left_out_hole=0, n_landed=0, n_pins=0, n_enclosed=0, n_bent=0, n_path=0, n_braces=0, n_legs=0, n_props=0, n_tip_fallback=0, n_tip_touch=0,
                     volume_mm3={}, volume_total_cm3=0.0, trunk_heights=[], trunk_d=[], tips_per_trunk=[], path_d=[])
         return dict(prims=[], kinds=[], heads=pos, assign=np.zeros(0, int), trunks=[], stats=zero, landed={})
     down = np.array([0, 0, -1.0])
@@ -766,6 +775,31 @@ def build_structure(V, F, contacts, P=Params, log=print):
     heads = np.zeros((n, 3))
     tipdir = np.zeros((n, 3))
     tip_ok = np.zeros(n, bool)
+
+    def tip_free(t, L):
+        # the whole tip, not only its end: beyond the first mm it must not touch the model a second time
+        ts = np.arange(1.0, L + 1e-6, 0.25)
+        r = (P.tip_d + (P.tip_base_d - P.tip_d) * ts / L) / 2
+        return (col.sdf(pos[:, None, :] + t[:, None, :] * ts[None, :, None]) >= r + 0.1).all(1)
+
+    ways = ((0.8, P.tip_len), (0.3, P.tip_len), (2.0, P.tip_len), (0.8, P.tip_len * 1.8), (0.0, P.tip_len * 1.8))
+    for w, L in ways:
+        t = nor + w * down
+        t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9)
+        hd = pos + t * L
+        take = (col.sdf(hd) >= P.clearance) & (hd[:, 2] > 0.5) & tip_free(t, L) & ~tip_ok
+        heads[take] = hd[take]
+        tipdir[take] = t[take]
+        tip_ok |= take
+    for a in np.arange(8) * (math.pi / 4) if not tip_ok.all() else ():      # turned aside, away from what is in the way
+        t = nor + 0.8 * down + 0.7 * np.array([math.cos(a), math.sin(a), 0])
+        t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9)
+        hd = pos + t * P.tip_len
+        take = (col.sdf(hd) >= P.clearance) & (hd[:, 2] > 0.5) & tip_free(t, P.tip_len) & ((t * nor).sum(1) >= 0.5) & (t[:, 2] < -0.5) & ~tip_ok
+        heads[take] = hd[take]
+        tipdir[take] = t[take]
+        tip_ok |= take
+    n_tip_touch = int((~tip_ok).sum())
     for w, L in ((0.8, P.tip_len), (0.3, P.tip_len), (2.0, P.tip_len), (0.8, P.tip_len * 1.8), (0.0, P.tip_len * 1.8)):
         t = nor + w * down
         t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9)
@@ -1127,7 +1161,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
                  n_left_out_visible=int((assign == -6).sum()), n_left_out_narrow=int((assign == -7).sum()), n_left_out_hole=int((assign == -8).sum()),
                  n_landed=int((assign == -5).sum()), n_pins=len(pins),
                  n_enclosed=int(enclosed.sum()), n_bent=len(bend), n_path=len(routes), n_braces=n_braces, n_legs=n_legs, n_props=n_props,
-                 n_tip_fallback=int(bad.sum()),
+                 n_tip_fallback=int(bad.sum()), n_tip_touch=n_tip_touch,
                  volume_mm3={k: round(float(v), 1) for k, v in vol.items()}, volume_total_cm3=round(float(sum(vol.values())) / 1000, 2),
                  trunk_heights=[round(t['height'], 1) for t in trunks], trunk_d=[round(float(t['d']), 1) for t in trunks],
                  tips_per_trunk=[int(t['tips']) for t in trunks],
@@ -1382,6 +1416,33 @@ def _tip_share(xy, C, Fz, R):
     return Fz / n + d @ bc + R * float(np.hypot(*bc))
 
 
+class _Limb:
+    """One connected piece of a layer and the sections below it that carry it, down to the last support tip.
+
+    sec: rows (x, y, area, var x, cov xy, var y, z) from the bottom up; held = it leads down to a tip, the plate or a
+    piece that is held; under = underside voxels since the last tip, where a new point can go."""
+    __slots__ = ('sec', 'held', 'under')
+
+    def __init__(self, sec, held, under):
+        self.sec, self.held, self.under = sec, held, under
+
+    def ratio(self, C, A, P):
+        """How hard a pull on area A at C bends the worst section: 1 = the limit. (lever / thickness of the section)
+        x (A / area of the section) / limb_reach; the thickness is measured in the direction of the lever."""
+        # areas are averaged over 3 layers: on a thin rod the number of voxels jumps from layer to layer
+        a = np.pad(self.sec[:, 2], 1, mode='edge')
+        a = (a[:-2] + a[1:-1] + a[2:]) / 3
+        A = min(A, float(np.mean(self.sec[-3:, 2]))) if len(a) >= 3 else A
+        d = C - self.sec[:, :2]
+        far = (d * d).sum(1) > 1e-6                 # straight below the pull there is no lever
+        if not far.any():
+            return 0.0
+        d, S, a = d[far], self.sec[far], a[far]
+        L2 = (d * d).sum(1)
+        var = (d[:, 0] ** 2 * S[:, 3] + 2 * d[:, 0] * d[:, 1] * S[:, 4] + d[:, 1] ** 2 * S[:, 5]) / L2
+        return float((A / a * np.sqrt(L2) / (2.2 * np.sqrt(var))).max()) / P.limb_reach
+
+
 def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print):
     """Layer by layer: the peel force on the newest layer of every part that hangs on supports, shared by
     the tips that already hold that part (rigid part, see _tip_share). Where a tip would have to hold more
@@ -1414,6 +1475,9 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
     s_max, s_at = 0.0, None
     no_tip = {}                                     # root -> [z first, z last, layers, largest layer area, x, y]
     lab_prev = None
+    limbs = {}                                      # run id of the layer below -> _Limb
+    slack = {}                                      # pieces bent too far: rounded place where they start -> worst case
+    limb_max, limb_at = 0.0, None
     capacity = float(P.area_per_point)
     wait = max(2, int(math.ceil(P.radius / h)))     # layers a tip keeps looking for the part it holds
     SL = 32
@@ -1425,6 +1489,7 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
             zw = (vox.lo[2] + k) * h - vox.shift[2]
             if not L.any():
                 lab_prev = None
+                limbs = {}
                 continue
             # runs along y in every row x
             pad = np.zeros((nx, ny + 2), np.int8)
@@ -1474,6 +1539,7 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
             # The first voxels of such an end can also be cut off from the rest (a layer with no voxel in between).
             # A tip whose part is missing in this layer takes the nearest voxel it finds, and the two are one part.
             here = None
+            touched = []                            # (run, tip) attached in this layer
             for t, i, j, tries in tk.get(k, []) + pending:
                 if t in tip_run:
                     if here is None:
@@ -1492,11 +1558,71 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
                         here = None
                     tip_run[t] = run
                     tip_xy[t] = tips[t][:2]
+                    touched.append(run)
             pending = [(t, i, j, n + 1) for t, i, j, n in tk.get(k, []) + pending if n < wait]
-            # load per part hanging on supports
-            roots = {}
             xw = (np.arange(nx) + vox.lo[0]) * h - vox.shift[0]
             yw0 = (vox.lo[1]) * h - vox.shift[1]
+            # bending of the pieces that grow out of the rest: every connected piece of this layer is followed down
+            # through the layers to the last tip, whatever part it belongs to and also on a part that stands on the plate
+            grp = _pieces(len(ids), pairs[0] - ids[0])
+            ng = int(grp.max()) + 1
+            ci, cj = np.nonzero(lab >= 0)
+            cg = grp[lab[ci, cj] - ids[0]]
+            cx, cy = xw[ci], yw0 + cj * h
+            cnt = np.bincount(cg, minlength=ng).astype(float)
+            mx, my = np.bincount(cg, cx, ng) / cnt, np.bincount(cg, cy, ng) / cnt
+            dx, dy = cx - mx[cg], cy - my[cg]
+            own = h * h / 12
+            sec = np.c_[mx, my, cnt * h * h, np.bincount(cg, dx * dx, ng) / cnt + own, np.bincount(cg, dx * dy, ng) / cnt,
+                        np.bincount(cg, dy * dy, ng) / cnt + own, np.full(ng, zw)]
+            par = [set() for _ in range(ng)]
+            for q in pairs[1:]:
+                for a, b in np.unique(q, axis=0):
+                    par[grp[a - ids[0]]].add(int(b))
+            below = np.zeros((nx, ny), bool) if lab_prev is None else lab_prev >= 0
+            fresh = [[] for _ in range(ng)]
+            fm = ~below[ci, cj]
+            for i, j, g_ in zip(ci[fm], cj[fm], cg[fm]):
+                fresh[g_].append((int(i), int(j), k))
+            hit = set(int(grp[r_ - ids[0]]) for r_ in touched)
+            limbs_new = {}
+            for g_ in range(ng):
+                C, A = sec[g_, :2], float(sec[g_, 2])
+                up = {id(limbs[b]): limbs[b] for b in par[g_] if b in limbs}.values()
+                up = [m for m in up if m.held]
+                if on_plate:
+                    m = _Limb(sec[g_:g_ + 1], True, [])
+                elif g_ in hit:                     # a tip right here: everything above starts from it
+                    m = _Limb(sec[g_:g_ + 1], True, [])
+                elif up:                            # where pieces grow together the one that is held best carries the rest
+                    m = min(up, key=lambda q: q.ratio(C, A, P))
+                    m = _Limb(np.concatenate([m.sec, sec[g_:g_ + 1]]), True, m.under + fresh[g_])
+                    r_ = m.ratio(C, A, P) if A >= P.limb_min_area else 0.0
+                    if r_ > 1.0 and fix:
+                        got = _limb_point(vox, m, C, A, tips, avoid, P)
+                        if got is not None:
+                            pos, nrm, kc = got
+                            tips.append(pos)
+                            nors.append(nrm)
+                            tip_run[len(tips) - 1] = int(ids[np.flatnonzero(grp == g_)[0]])
+                            tip_xy[len(tips) - 1] = pos[:2]
+                            new.append(dict(pos=pos, normal=nrm, kind='load', why='limb', must=False))
+                            top = m.sec[:, 6] >= (vox.lo[2] + kc) * h - vox.shift[2] - 1e-6
+                            m = _Limb(m.sec[top], True, [q for q in m.under if q[2] >= kc])
+                            r_ = m.ratio(C, A, P)
+                    if r_ > limb_max:
+                        limb_max, limb_at = r_, [round(float(C[0]), 1), round(float(C[1]), 1), round(float(zw), 1)]
+                    if r_ > 1.0:                    # still bent too far: no room for a point. One entry per piece
+                        key = tuple(np.round(m.sec[0, [0, 1, 6]] / 2).astype(int).tolist())
+                        if key not in slack or r_ > slack[key][0]:
+                            slack[key] = (r_, [round(float(C[0]), 1), round(float(C[1]), 1), round(float(zw), 1)], A)
+                else:
+                    m = _Limb(sec[g_:g_ + 1], False, [])
+                for r_id in ids[grp == g_]:
+                    limbs_new[int(r_id)] = m
+            limbs = limbs_new
+            # load per part hanging on supports
+            roots = {}
             for rid, x, a, b in zip(ids, sx, sy, ey):
                 rt = uf.find(int(rid))
                 if uf.plate[rt]:
@@ -1610,7 +1736,145 @@ def load_check(V, F, contacts, assign, P=Params, avoid=None, fix=True, log=print
              for e in no_tip.values() if e[2] * h >= P.load_blind_h]
     blind.sort(key=lambda g: -g['height'])
     return dict(u_max=u_max, at=at, layers_over=over, new=new, limit=lim_at, tips=n_at, excess=max(0.0, u_max - lim_at),
-                fix=int(P.load_fix), blind=blind, reach_max=s_max, reach_at=s_at)
+                fix=int(P.load_fix), blind=blind, reach_max=s_max, reach_at=s_at,
+                limb_max=limb_max, limb_at=limb_at,
+                limbs=[dict(at=a, ratio=round(r, 2), area=round(A, 1)) for r, a, A in sorted(slack.values(), key=lambda q: -q[0])])
+
+
+def _pieces(n, pairs):
+    """Group number (0, 1, ...) of each of n runs; pairs (m,2) = runs that touch."""
+    p = list(range(n))
+
+    def find(a):
+        while p[a] != a:
+            p[a] = p[p[a]]
+            a = p[a]
+        return a
+    for a, b in np.unique(pairs, axis=0):
+        a, b = find(int(a)), find(int(b))
+        p[max(a, b)] = min(a, b)
+    return np.unique([find(i) for i in range(n)], return_inverse=True)[1].reshape(-1)
+
+
+def _limb_point(vox, m, C, A, tips, avoid, P):
+    """Place for a point that keeps the piece m from bending: on its underside, as close to the pull at C as possible.
+    Returns (pos, normal, layer) or None."""
+    cand = np.array(m.under, float).reshape(-1, 3)
+    if not len(cand):
+        return None
+    cw = (cand + vox.lo) * vox.h - vox.shift
+    d2 = np.full(len(cw), np.inf)
+    for q in tips:
+        d2 = np.minimum(d2, ((cw - q) ** 2).sum(1))
+    ok = d2 > P.load_spacing ** 2
+    for q in avoid:
+        ok &= ((cw - q) ** 2).sum(1) > P.radius ** 2
+    order = np.flatnonzero(ok)[np.argsort(((cw[ok, :2] - C) ** 2).sum(1), kind='stable')]
+    for facing in (P.load_facing, P.limb_facing):
+        for c in order[:60]:
+            i, j, kc = cand[c].astype(int)
+            b3 = vox.block(i, j, kc)
+            g = np.array([b3[2, 1, 1] - b3[0, 1, 1], b3[1, 2, 1] - b3[1, 0, 1], b3[1, 1, 2] - b3[1, 1, 0]], float)
+            gl = np.linalg.norm(g)
+            if gl < 1e-9 or g[2] / gl > -facing:
+                continue
+            top = m.sec[:, 6] >= cw[c, 2] - 1e-6        # does it help? only the sections above it are left to bend
+            if _Limb(m.sec[top], True, []).ratio(C, A, P) > 0.9 * m.ratio(C, A, P):
+                continue
+            nrm = g / gl
+            return vox.world((i, j, kc)) - float(b3[1, 1, 1]) * nrm, nrm, int(kc)
+    return None
+
+
+# ----------------------------------------------------------- hollows
+def find_hollows(V, F, P=Params):
+    """Hollows that make trouble whatever the supports are.
+
+    The part hangs upside down from the build plate and the film is at the newest layer. A hollow that opens towards
+    the film (a bowl standing upright) and has no way out through the layers already printed is shut off by the film
+    and sucks on it at every layer. One that opens towards the plate (a cup upside down) is open and harmless.
+
+    Returns (cups, closed). cups: list of dict(area = largest shut area in one layer, at, z0, z1, layers), largest
+    first; closed: volumes (mm3) of cavities with no opening at all: liquid resin stays inside, and the file of
+    solid_union() has them filled."""
+    h = P.load_voxel
+    vox = voxelize(V, F, h, shift=(0.37, 0.41, 0.5))
+    nx, ny, nz = vox.shape
+    p = [0]                                         # set 0 = the outside
+
+    def find(a):
+        while p[a] != a:
+            p[a] = p[p[a]]
+            a = p[a]
+        return a
+    rec = {}                                        # set -> [largest area, x, y, z0, z1, layers]
+    prev = None
+    for z0 in range(0, nz, 32):
+        sol = vox.slab(z0, min(nz, z0 + 32)) < 0
+        for kk in range(sol.shape[2]):
+            air = ~sol[:, :, kk]
+            zw = (vox.lo[2] + z0 + kk) * h - vox.shift[2]
+            if zw < 0:
+                continue                            # below the plate
+            if air.all():
+                prev = np.zeros((nx, ny), int)
+                continue
+            seed = np.zeros((nx, ny), bool)
+            seed[0] = seed[-1] = True
+            seed[:, 0] = seed[:, -1] = True
+            lab = np.where(_flood(seed, air), 0, -1)
+            rest = air & (lab < 0)
+            now = []
+            while rest.any():
+                i, j = np.unravel_index(np.argmax(rest), rest.shape)
+                s0 = np.zeros((nx, ny), bool)
+                s0[i, j] = True
+                b = _flood(s0, rest)
+                rest &= ~b
+                if b.sum() < 4:
+                    continue
+                p.append(len(p))
+                lab[b] = len(p) - 1
+                now.append((len(p) - 1, b))
+            if prev is not None:
+                m = (lab >= 0) & (prev >= 0) & (lab + prev > 0)
+                for a, b in np.unique(np.stack([lab[m], prev[m]], 1), axis=0):
+                    a, b = find(int(a)), find(int(b))
+                    if a == b:
+                        continue
+                    a, b = min(a, b), max(a, b)
+                    p[b] = a
+                    if b in rec:                    # keep the record of a hollow that finds a way out only now
+                        rec.setdefault(('was', b), rec.pop(b)) if a == 0 else None
+                        if a and a in rec:
+                            o, q = rec[a], rec.pop(b)
+                            rec[a] = (o[:3] if o[0] >= q[0] else q[:3]) + [min(o[3], q[3]), max(o[4], q[4]), o[5] + q[5]]
+                        elif a:
+                            rec[a] = rec.pop(b)
+            area = {}
+            for n, b in now:
+                r = find(n)
+                if r:
+                    area.setdefault(r, []).append(b)
+            for r, bs in area.items():
+                b = np.logical_or.reduce(bs)
+                A = float(b.sum()) * h * h
+                e = rec.setdefault(r, [0.0, 0.0, 0.0, zw, zw, 0])
+                if A > e[0]:
+                    q = np.argwhere(b).mean(0)
+                    e[:3] = [A, (q[0] + vox.lo[0]) * h - vox.shift[0], (q[1] + vox.lo[1]) * h - vox.shift[1]]
+                e[4], e[5] = zw, e[5] + 1
+            prev = lab
+    cups = [dict(area=round(e[0]), at=[round(float(e[1]), 1), round(float(e[2]), 1)], z0=round(float(e[3]), 1), z1=round(float(e[4]), 1), layers=e[5])
+            for e in rec.values() if e[0] >= P.suction_min and e[5] * h >= P.suction_min_h]
+    cups.sort(key=lambda c: -c['area'])
+    sh = shell_labels(F, len(V))
+    T = np.asarray(V)[np.asarray(F)]
+    vol = np.einsum('ij,ij->i', T[:, 0], np.cross(T[:, 1], T[:, 2])) / 6
+    _, inv = np.unique(sh, return_inverse=True)
+    vol = np.bincount(inv.reshape(-1), vol)
+    closed = sorted((round(float(-v), 1) for v in vol if v <= -P.cavity_min), reverse=True)
+    return cups, closed
 
 
 # ----------------------------------------------------------- walls
@@ -1805,6 +2069,7 @@ def generate(V, F, P=Params, log=print, avoid=None, rib_mask=None, islands=True)
             points = [c for c in points if c['kind'] != 'load' or np.linalg.norm(L - c['pos'], axis=1).min() > 1e-6]
             contacts, st = _build(V, F, points, P, log, rib_mask)
     info['n_load'] = sum(1 for c in points if c['kind'] == 'load')
+    info['n_limb'] = sum(1 for c in points if c['kind'] == 'load' and c.get('why') == 'limb')
     info['n_reach'] = sum(1 for c in points if c['kind'] == 'load' and c.get('why') == 'reach')
     st['points'] = points
     info['islands_checked'] = False
@@ -1818,6 +2083,8 @@ def _finish(V, F, contacts, info, st, P):
     held = [c for c, a in zip(contacts, st['assign']) if a not in NO_SUPPORT and c['kind'] != 'rib_leg']
     info['force_deficit'] = force_deficit(held, info, P)
     info['load'] = load_check(V, F, contacts, st['assign'], P, fix=False)
+    if 'cups' not in info:                          # depends on the model only
+        info['cups'], info['closed'] = find_hollows(V, F, P)
 
 
 def check_islands(V, F, contacts, info, st, P=Params, log=print, rib_mask=None):
@@ -1903,7 +2170,7 @@ def generate_visible(V, F, P=Params, vis=None, log=print, rounds=6, islands=True
         if vis is None:
             return contacts, info, st
         bad = _on_visible(contacts, info, st, vis, P)
-        score = (info['force_deficit'], round(info['load']['excess'], 1), len(bad))
+        score = (info['force_deficit'], round(info['load']['excess'], 1), len(info['load']['limbs']), len(bad))
         if best is None or score < best[0]:         # holding first, looks second
             best = (score, contacts, info, st)
         if not len(bad):
@@ -2094,11 +2361,25 @@ def report(info, st):
         lines.insert(-1, 'slender pieces      reach past the nearest tip up to %.1f x the allowed %.0f x thickness%s, %d point(s) added for it' % (
             info['load']['reach_max'], Params.slender_reach, ' at %s' % info['load']['reach_at'] if info['load']['reach_max'] > 1 else '',
             info.get('n_reach', 0)))
+    limbs = info['load'].get('limbs', [])
+    lines.insert(-1, 'pieces that stick out  bent up to %.1f x the limit, %d point(s) added for it, %d piece(s) still over the limit' % (
+        info['load'].get('limb_max', 0), info.get('n_limb', 0), len(limbs)))
+    for g in limbs[:8]:
+        lines.insert(-1, '                    WARNING at (%.1f, %.1f, %.1f): %.1f x the limit, layer area %.1f mm2: may bend, support it by hand or turn the model' % (
+            *g['at'], g['ratio'], g['area']))
+    if s.get('n_tip_touch'):
+        lines.insert(-1, 'tips                %d run close along the model and will be harder to remove' % s['n_tip_touch'])
+    for g in info.get('cups', [])[:8]:
+        lines.append('WARNING suction cup  %d mm2 shut off at (%.1f, %.1f), z %.1f to %.1f: needs a hole at its lowest point (near z %.1f)' % (
+            g['area'], *g['at'], g['z0'], g['z1'], g['z0']))
+    if info.get('closed'):
+        lines.append('WARNING closed cavity  %s mm3, no opening: liquid resin would stay inside; --solid fills it' % ', '.join('%.0f' % v for v in info['closed'][:8]))
     blind = info['load'].get('blind', [])
     if blind:
-        lines.insert(-1, '                    %d part(s) not checked: no tip was found holding them' % len(blind))
+        at_ = lambda x: lines.insert(next(i for i, q in enumerate(lines) if q.startswith('check of the result')), x)      # noqa: E731
+        at_('                    %d part(s) not checked: no tip was found holding them' % len(blind))
         for g in blind[:8]:
-            lines.insert(-1, '                    from (%.1f, %.1f, %.1f) over %.1f mm of height, layer area up to %.0f mm2' % (*g['at'], g['height'], g['area']))
+            at_('                    from (%.1f, %.1f, %.1f) over %.1f mm of height, layer area up to %.0f mm2' % (*g['at'], g['height'], g['area']))
     if 'on_visible' in info:
         lines.insert(1, 'on visible surfaces %d of them' % info['on_visible'])
     for g in info.get('islands_left', []):
@@ -2221,6 +2502,7 @@ def main(argv=None):
         with open(a.report, 'w') as f:
             json.dump(dict(stats=st['stats'], n_islands=info['n_islands'], n_force=info['n_force'],
                            max_layer_area=info['max_layer_area'], force_deficit=info['force_deficit'],
+                           cups=info['cups'], closed=info['closed'], limbs=info['load']['limbs'],
                            islands_left=info['islands_left']), f, default=float, indent=1)
     print(report(info, st))
     print('written', a.out + (', ' + a.merged if a.merged else '') + (', ' + a.solid if a.solid else '') + (', %s.glb/.json' % a.view if a.view else ''))

@@ -566,6 +566,25 @@ def tip_in_corner():
 
 
 @test
+def strand_below_strand():
+    """Two thin strands close above each other: no support for the upper one may go through the lower one."""
+    s = _solid((-14, -8, -1), (14, 8, 24))
+    s.add(s.box((-12, -1.0, 12), (12, 1.0, 13.0))).add(s.box((-12, -1.6, 14.2), (12, 1.6, 15.4))).add(s.box((-13, -3, 0), (-11, 3, 22)))
+    r = Result(*s.mesh(), lift=0)
+    bad = r.common()
+    col = sg.Collision(r.V, r.F, 0.1)
+    worst = 0.0
+    for p0, p1, r0, r1 in r.st['prims']:
+        L = np.linalg.norm(p1 - p0)
+        t = np.arange(0, L, 0.05)
+        if len(t):
+            worst = max(worst, float((col.sdf(p0 + (p1 - p0) * (t / L)[:, None]) < 0).sum() * 0.05))
+    expect(worst <= 0.45, 'a support runs %.2f mm inside the model' % worst, bad)
+    r.note = 'deepest support axis inside the model %.2f mm; %d points had something in the way' % (worst, r.s.get('n_tip_blocked', 0))
+    return r, bad
+
+
+@test
 def repeatable():
     """Same input, same output."""
     s = _solid((-12, -12, -12), (12, 12, 12))

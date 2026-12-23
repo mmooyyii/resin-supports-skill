@@ -167,6 +167,7 @@ class Params:
     island_min_h = 0.3      # mm: an island left in the result gets a support if it is at least this big and stays
                             # unsupported over at least this height (a flat patch that joins the layer above does not count)
     coarse = 0.5            # mm, voxel of the collision grid
+    fine = 0.2              # mm, voxel of the grid that keeps tips from going through thin strands
     grid_step = 2.5         # mm, spacing of candidate trunk positions
 
 
@@ -788,12 +789,19 @@ def build_structure(V, F, contacts, P=Params, log=print):
     heads = np.zeros((n, 3))
     tipdir = np.zeros((n, 3))
     tip_ok = np.zeros(n, bool)
+    fine = collision(V, F, P.fine)                  # strands thinner than a cell of the coarse grid must not be missed
 
-    def tip_free(t, L):
+    def tip_free(t, L, c=None):
         # the whole tip, not only its end: beyond the first mm it must not touch the model a second time
         ts = np.arange(1.0, L + 1e-6, 0.25)
         r = (P.tip_d + (P.tip_base_d - P.tip_d) * ts / L) / 2
-        return (col.sdf(pos[:, None, :] + t[:, None, :] * ts[None, :, None]) >= r + 0.1).all(1)
+        q = pos[:, None, :] + t[:, None, :] * ts[None, :, None]
+        return (col.sdf(q) >= r + 0.1).all(1) & (fine.sdf(q) >= r + 0.05).all(1)
+
+    def not_through(t, L):
+        # second choice: the side of the tip may graze the model, but its core must stay outside
+        ts = np.arange(1.0, L + 1e-6, 0.1)
+        return (fine.sdf(pos[:, None, :] + t[:, None, :] * ts[None, :, None]) >= 0.15).all(1)
 
     ways = ((0.8, P.tip_len), (0.3, P.tip_len), (2.0, P.tip_len), (0.8, P.tip_len * 1.8), (0.0, P.tip_len * 1.8))
     for w, L in ways:
@@ -818,13 +826,29 @@ def build_structure(V, F, contacts, P=Params, log=print):
         t /= np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9)
         hd = pos + t * L
         ok = (col.sdf(hd) >= P.clearance) & (hd[:, 2] > 0.5)
-        take = ok & ~tip_ok
+        take = ok & ~tip_ok & not_through(t, L)
         heads[take] = hd[take]
         tipdir[take] = t[take]
         tip_ok |= take
     bad = ~tip_ok                                   # no clear direction: straight along the normal
     heads[bad] = pos[bad] + nor[bad] * P.tip_len
     tipdir[bad] = nor[bad]
+    # Something is in the way of every tip (a strand of hair close below another one): a straight support would go
+    # right through it. Such a point only gets a path around, a short strut inside the gap, or nothing.
+    blocked = bad & ~not_through(tipdir, P.tip_len)
+    room = np.full(n, 99.0)
+    for j in np.flatnonzero(blocked):
+        tg = np.arange(0.3, 12.0, 0.05)
+        best = None
+        for w in (0.0, 0.3, 0.8, 2.0):
+            t = nor[j] + w * down
+            t /= max(np.linalg.norm(t), 1e-9)
+            hit = fine.sdf(pos[j] + t * tg[:, None]) <= 0.0
+            g = float(tg[hit.argmax()]) if hit.any() else 99.0
+            if best is None or g > best[0] + 0.05:
+                best = (g, t)
+        room[j], tipdir[j] = best
+        heads[j] = pos[j] + tipdir[j] * min(P.tip_len, room[j] / 2)
     # --- free columns below the heads
     fh_p = col.free_height(P.pillar_d / 2 + P.clearance)
     fh_t = col.free_height(P.trunk_d_max / 2 + P.clearance)
@@ -834,7 +858,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
     assign[(heads[:, 2] <= P.low_z) & col_free] = -2
     # inside a closed cavity (only a drain hole leads out) a support has to stay inside: it stands on the cavity floor
     enclosed = np.array([openness(col, hd) < P.enclosed_max for hd in heads])
-    assign[enclosed] = -3
+    assign[enclosed | blocked] = -3
     # --- candidate trunks on a grid
     reach_max = max([P.branch_reach] + [r for r, _ in P.relax])
     mn = pos[:, :2].min(0) - reach_max
@@ -906,7 +930,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
     # --- leftovers: own pillar if the column below is free, else one bend (tip -> waypoint -> trunk)
     rest = assign == -1
     assign[rest & col_free] = -2
-    assign[enclosed] = -3
+    assign[enclosed | blocked] = -3
     bend = {}                                       # tip -> (waypoint, candidate, attach height)
     rng = np.random.default_rng(0)
     r_reach, r_angle = P.relax[-1]
@@ -967,14 +991,15 @@ def build_structure(V, F, contacts, P=Params, log=print):
             g.mark_column(C[t['ci']], P.pad_h, t['H'])
         for j in left[np.argsort(heads[left, 2])]:
             # the tip as it is, then longer tips that reach out of a pocket
-            cands = [(heads[j].copy(), tipdir[j].copy())]
+            cands = [] if blocked[j] else [(heads[j].copy(), tipdir[j].copy())]
             for wgt in (0.0, 0.5, 1.5):
                 t = nor[j] + wgt * down
                 t /= max(np.linalg.norm(t), 1e-9)
                 for L in (5.0, 8.0, 12.0, 16.0):
                     hd = pos[j] + t * L
                     if hd[2] > 1.0 and col.sdf(hd) >= P.clearance + P.tip_base_d / 2 \
-                            and _seg_clear(col, hd[None], pos[j][None], P.clearance, skip_end=1.5)[0]:
+                            and _seg_clear(col, hd[None], pos[j][None], P.clearance, skip_end=1.5)[0] \
+                            and _seg_clear(fine, hd[None], pos[j][None], P.tip_base_d / 2, skip_end=1.0, n=80)[0]:
                         cands.append((hd, t))
             for hd, t in cands:
                 for d in (max(P.relax_branch_d, hd[2] / P.slender), 2.0, P.relax_branch_d):
@@ -995,7 +1020,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
     for j in np.flatnonzero(assign == -3):
         # how much room is there in front of the contact?
         ray = col.sdf(pos[j] + tipdir[j][None] * tg[:, None]) <= 0.05
-        gap = float(tg[ray.argmax()]) if ray.any() else 99.0
+        gap = room[j] if blocked[j] else float(tg[ray.argmax()]) if ray.any() else 99.0
         if gap < P.gap_min:
             if must[j]:                             # an island must be held: a pin straight across the gap
                 pins[j] = pos[j] + tipdir[j] * gap
@@ -1174,7 +1199,7 @@ def build_structure(V, F, contacts, P=Params, log=print):
                  n_left_out_visible=int((assign == -6).sum()), n_left_out_narrow=int((assign == -7).sum()), n_left_out_hole=int((assign == -8).sum()),
                  n_landed=int((assign == -5).sum()), n_pins=len(pins),
                  n_enclosed=int(enclosed.sum()), n_bent=len(bend), n_path=len(routes), n_braces=n_braces, n_legs=n_legs, n_props=n_props,
-                 n_tip_fallback=int(bad.sum()), n_tip_touch=n_tip_touch,
+                 n_tip_fallback=int(bad.sum()), n_tip_touch=n_tip_touch, n_tip_blocked=int(blocked.sum()),
                  volume_mm3={k: round(float(v), 1) for k, v in vol.items()}, volume_total_cm3=round(float(sum(vol.values())) / 1000, 2),
                  trunk_heights=[round(t['height'], 1) for t in trunks], trunk_d=[round(float(t['d']), 1) for t in trunks],
                  tips_per_trunk=[int(t['tips']) for t in trunks],

@@ -32,7 +32,7 @@ The picture and the numbers are from the first version. With the present, more c
 
 </details>
 
-The example model is a slender figure built by a script (`examples/make_figure.py`), 14 cm tall, 22 cm³, leaned back
+The example model is a slender figure built by a script (`supportgen example`), 14 cm tall, 22 cm³, leaned back
 25°. It collects the things that are hard to support: a wide hat brim, an outstretched arm, a cloak that is open
 underneath, thin legs and a long thin staff. Contact colours show how flat the surface is (red = flattest).
 
@@ -77,7 +77,7 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
    - Optional (`--set ribs=1`): where many points sit close together on a downward face, thin walls
      (0.8 mm) with a row of teeth every 1.6 mm replace the single tips; a wall is carried by a leg every 8 mm.
      A wall holds along a line, which helps against the lever below, and it comes off in one piece. Meant for
-     faces nobody sees (the bottom of a base); `generate(..., rib_mask=...)` limits it to such spots.
+     faces nobody sees (the bottom of a base).
 3. **Load check (lever)** — the peel force pulls where the newest layer is. Every part that hangs on supports
    is treated as rigid and the force is shared by the tips that already hold it; a tip far from where the
    force pulls gets more (a lever). Where the worst tip would hold more than the limit (in units of what
@@ -98,7 +98,7 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
    its lowest point sucks on the film; a cavity with no opening keeps liquid resin inside, and `--solid` fills it.
 5. **Check of the result** — model + supports are cut into 0.1 mm layers once more by a separate pass that
    shares nothing with step 1: whatever would still be printed in mid-air gets a support of its own, and the
-   report says how many islands are left (`check_islands.py` runs the same check on any STL).
+   report says how many islands are left (`supportgen check` runs the same check on any STL).
 
 ## A second comparison
 
@@ -112,37 +112,34 @@ An 18 cm one-piece figure (64 cm³), same orientation, again against SatelLite's
 
 These are geometric comparisons only. Whether the smaller number of points holds the print has not been tested.
 
-## Requirements
+## Install
 
-Python 3 with `numpy` and `pyopenvdb`; `manifold3d` is optional and gives a smoother `--solid` file. Both ship with Blender, so the easiest way is Blender's
-bundled Python (tested with Blender 5.2 on macOS):
+One program, no other software needed (no Python, no Blender). With [Rust](https://rustup.rs) installed:
 
 ```sh
-# macOS
-PY="/Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13"
-# Windows: <Blender>\5.2\python\bin\python.exe      Linux: <blender>/5.2/python/bin/python3.13
+cargo install --git https://github.com/mmooyyii/resin-supports-skill      # or, in a clone: cargo install --path .
 ```
 
-Blender itself is not started and `bpy` is not used.
+It can also be used as a Rust library (`supportgen::generate`). Tested on macOS only.
 
-Optional, faster: a few hot loops also exist in Rust (`native/`). With [Rust](https://rustup.rs) installed,
-`sh native/build.sh "$PY"` builds `sgnative` next to `supportgen.py` and it is used automatically; the results
-are the same as without it (checked byte for byte), only faster (the 7 small examples with `--orient`: 3.7 → 2.5 min).
+The Python version this was ported from (`*.py`, `native/`) is still in the repository for scripts that import it as a
+library. It is not developed further.
 
 ## Usage
 
 ```sh
 # supports for a model that is already oriented and lifted
-$PY supportgen.py model.stl -o supports.stl
+supportgen generate model.stl -o supports.stl
 
 # lift the model 4 mm, also write the file for the slicer (model + supports as one closed shell) and data for the viewer
-$PY supportgen.py model.stl --lift 4 -o supports.stl --solid print.stl --view out/model
+supportgen generate model.stl --lift 4 -o supports.stl --solid print.stl --view out/model
 
 # change parameters
-$PY supportgen.py model.stl --set self_angle=50 --set radius=2.5
+supportgen generate model.stl --set self_angle=50 --set radius=2.5
 ```
 
-`--solid` re-meshes model and supports on a 0.06 mm grid into one closed shell: this is the file for the slicer.
+`--solid` re-meshes model and supports on a 0.06 mm grid into one closed shell: this is the file for the slicer. It has no
+open edges, no triangles that cross each other and no points closer than 0.01 mm, so a slicer has nothing to repair.
 `--merged` only puts the model and the separate support sticks into one file; the sticks cross each other and
 the model. ELEGOO SatelLite offers to repair such a file (104 intersections on one figure), and in the repaired
 file supports were detected as islands, so do not slice that one.
@@ -152,26 +149,31 @@ by another 3 mm the whole foot is reported as one island.
 ### Starting from a glb
 
 A glb from a model generator (Tripo etc.) is usually not ready: wrong size, not always one closed
-solid, not oriented. `prepare_model.py` does all of that in one step:
+solid, not oriented. `supportgen prepare` does all of that in one step:
 
 ```sh
 # scale to 150 mm, make it one solid, lean it back 30 degrees, lift it 4 mm
-$PY prepare_model.py figure.glb figure.stl --height 150 --lean 30 --lift 4
+supportgen prepare figure.glb figure.stl --height 150 --lean 30 --lift 4
 ```
 
-It prints the model's "up" direction; pass it to `supportgen.py --up` so the viewer can tell whether a
+It prints the model's "up" direction; pass it to `supportgen generate --up` so the viewer can tell whether a
 contact sits on a downward or a sideways surface.
 
 ### Try the demo
 
 ```sh
-$PY examples/make_figure.py                        # builds examples/figure.stl (the figure above, no download)
-$PY supportgen.py examples/figure.stl -o examples/figure-supports.stl --view examples/figure --up 0,0.4226,0.9063
+supportgen example examples/figure.stl              # builds examples/figure.stl (the figure above, no download)
+supportgen generate examples/figure.stl -o examples/figure-supports.stl --view examples/figure --up 0,0.4226,0.9063
 python3 -m http.server 8000                        # then open http://127.0.0.1:8000/viewer.html?data=examples/figure
 ```
 
-`examples/make_gnome.py` is a second example: it downloads a real-world model (the Garden Gnome from Poly Haven,
-CC0) and turns it into a printable solid STL.
+A second example, a real-world model: the Garden Gnome from [Poly Haven](https://polyhaven.com/a/garden_gnome) (CC0).
+
+```sh
+U=https://dl.polyhaven.org/file/ph-assets/Models/gltf/1k/garden_gnome
+curl -fLO $U/garden_gnome_1k.gltf -fLO $U/garden_gnome.bin
+supportgen prepare garden_gnome_1k.gltf gnome.stl --height 80 --lean 20 --lift 4
+```
 
 ### Viewer
 
@@ -184,20 +186,23 @@ It needs a local web server because browsers do not load files from `file://`.
 Add supports in SatelLite, use *export model and supports* to get one STL, then:
 
 ```sh
-$PY compare_satellite.py export.stl --view out/compare      # viewer shows both side by side
+supportgen compare export.stl --view out/compare      # viewer shows both side by side
 ```
 
-### Other scripts
+### All commands
 
-| file | purpose |
+`supportgen <command> --help` lists the options.
+
+| command | purpose |
 |---|---|
-| `prepare_model.py` | scale, solidify, orient and lift a glb / gltf / stl |
-| `orient_search.py` | search the print orientation: 1500 up directions scored with quick estimates (supported area, how much of it is visible, support height, islands, largest layer), local steps of 4 / 2 / 1 deg around the best, then the full run on the top 3; needs `--up` and `--front` of the standing model |
-| `orient_sweep.py` | run the algorithm for a grid of orientations (turn × lean) and list contacts / volume |
-| `run_models.py` | one summary line per model for a list of STL files |
-| `check_islands.py` | independent check of any model + supports STL: lists what would be printed in mid-air |
-| `test_supportgen.py` | 22 synthetic models with known answers; run it after every change |
-| `solids.py` | builds the test solids from boxes, cylinders, spheres |
+| `generate` | supports for an oriented STL |
+| `prepare` | scale, solidify, orient and lift a glb / gltf / stl |
+| `orient` | search the print orientation: 1500 up directions scored with quick estimates (supported area, how much of it is visible, support height, islands, largest layer), local steps of 4 / 2 / 1 deg around the best, then the full run on the top 3; needs `--up` and `--front` of the standing model |
+| `sweep` | run the algorithm for a grid of orientations (turn × lean) and list contacts / volume |
+| `check` | independent check of any model + supports STL: lists what would be printed in mid-air |
+| `compare` | compare with an export from ELEGOO SatelLite |
+| `models` | one summary line per model for a list of STL files |
+| `example` | write the figure above |
 
 ## Use as a skill
 
@@ -210,7 +215,7 @@ git clone https://github.com/mmooyyii/resin-supports-skill ~/.claude/skills/resi
 
 ## Parameters
 
-All in `class Params` at the top of `supportgen.py`. The ones that matter most:
+All in `src/params.rs`; change them with `--set name=value`. The ones that matter most:
 
 | name | default | meaning |
 |---|---|---|
@@ -236,10 +241,10 @@ has been measured on a specific printer or resin. They need a calibration print.
 ## Tests
 
 ```sh
-$PY test_supportgen.py
+cargo test --release
 ```
 
-Twenty-two models built from simple shapes: a cube on the plate needs nothing, a 1 mm ledge needs
+Twenty-five tests with models built from simple shapes: a cube on the plate needs nothing, a 1 mm ledge needs
 nothing but a 6 mm shelf does, a pin hanging in mid-air must be held, supports inside a closed box
 must stand on its floor and not leave through the drain hole, and so on. Every test also checks
 that nothing touches the model, nothing is left without a route, every island is held and the
@@ -250,7 +255,8 @@ peel-force rule is met.
 - Not validated by printing. Parameters are guesses backed by PrusaSlicer's defaults.
 - Contacts are not yet moved towards less visible surfaces (only struts standing on the model are).
 - Left-out points are real unsupported overhangs; check them.
-- No built-in orientation optimiser (`orient_sweep.py` only lists candidates).
+- Moving the model by a tenth of a millimetre changes the result a little (figure above: 187 to 201 contacts), because it is
+  sampled on a grid. On thin strands a warning can appear or go away that way.
 - Binary STL only. One part per file.
 - Branches go straight from the trunk to each tip; they are not merged into sub-branches yet.
 
@@ -258,9 +264,8 @@ peel-force rule is met.
 
 The layer-by-layer island / overhang analysis and the peel-force rule follow ideas used in
 [PrusaSlicer](https://github.com/prusa3d/PrusaSlicer)'s SLA support generator; no code was taken
-from it. Voxelisation uses [OpenVDB](https://www.openvdb.org/), the viewer uses
-[three.js](https://threejs.org/).
+from it. The viewer uses [three.js](https://threejs.org/).
 
 ## License
 
-[MIT](LICENSE). The Garden Gnome used in the example is CC0 from Poly Haven; it is not part of this repository and is downloaded by the script.
+[MIT](LICENSE). The Garden Gnome used in the example is CC0 from Poly Haven; it is not part of this repository.

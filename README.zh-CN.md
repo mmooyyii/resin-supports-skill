@@ -29,7 +29,7 @@
 
 </details>
 
-示例模型是用程序拼出来的一个细长人形（`examples/make_figure.py`），高 14 cm，22 cm³，后仰 25°，集中了几种难撑的结构：
+示例模型是用程序拼出来的一个细长人形（`supportgen example`），高 14 cm，22 cm³，后仰 25°，集中了几种难撑的结构：
 宽帽檐、平伸的手臂、下面敞开的披风、细腿、细长的杖。接触点的颜色表示所在的面有多平（红色最平）。
 
 > **现状：实验性质。**默认参数**没有**经过打印验证。支撑越少，打印失败的风险越高。
@@ -63,7 +63,7 @@
    - 垫片和垫片之间的连杆厚 0.8 mm，贴平台的一面更窄，铲刀能插进去，整个底部可以一次铲下来。
    - 可选（`--set ribs=1`）：一大片朝下的面上点很密的地方，用薄墙代替一根根单独的尖头：墙厚 0.8 mm，顶边每 1.6 mm
      一个小齿顶到模型，每 8 mm 一条腿接到下面。墙沿一条线拉住模型，抗杠杆更好，拆的时候整片掰下来。
-     适合放在看不见的面上（比如底座底面）；`generate(..., rib_mask=...)` 可以限定只在这些地方用。
+     适合放在看不见的面上（比如底座底面）；加 `--front` 时只在看不见的面上自动使用。
 3. **受力检查（杠杆）**：剥离力作用在最新的一层上。把每个挂在支撑上的部分当成刚体，力由已经撑着它的尖头分担，
    离力的作用点越远的尖头分得越多（杠杆）。最吃力的尖头超过上限（单位是"`area_per_point` 层面积的拉力"）时，
    就在这一部分朝下的表面上补点，补在最能减轻那个尖头负担的位置；小块上找不到离已有尖头 `radius` 远的位置时，允许近到 `load_spacing`（1.5 mm）。
@@ -78,7 +78,7 @@
 4. **空腔**：只报告，不处理。朝离型膜开口、最低处又没有孔的空腔（正放的碗）会像吸盘一样吸住离型膜；
    完全没有开口的空腔会留住液态树脂，而且 `--solid` 会把它填实。
 5. **检查结果**：把模型和支撑合在一起，用另一段独立的代码（和第 1 步没有共用逻辑）按 0.1 mm 重新切一遍层，
-   还会悬空打印的部分自动补支撑，报告里写出最后还剩几个孤岛（`check_islands.py` 可以对任意 STL 做同样的检查）。
+   还会悬空打印的部分自动补支撑，报告里写出最后还剩几个孤岛（`supportgen check` 可以对任意 STL 做同样的检查）。
 
 ## 另一个对比
 
@@ -92,61 +92,63 @@
 
 这些都只是几何上的对比。更少的接触点能不能撑住打印，没有验证过。
 
-## 运行环境
+## 安装
 
-需要带 `numpy` 和 `pyopenvdb` 的 Python 3；装了 `manifold3d`（可选）时 `--solid` 输出的表面更光滑。Blender 自带这两个库，所以最简单的办法是用 Blender 自带的 Python
-（在 macOS 的 Blender 5.2 上测试过）：
+只有一个程序，不依赖别的软件（不需要 Python 和 Blender）。装好 [Rust](https://rustup.rs) 后：
 
 ```sh
-# macOS
-PY="/Applications/Blender.app/Contents/Resources/5.2/python/bin/python3.13"
-# Windows: <Blender>\5.2\python\bin\python.exe      Linux: <blender>/5.2/python/bin/python3.13
+cargo install --git https://github.com/mmooyyii/resin-supports-skill      # 已经克隆了仓库就用 cargo install --path .
 ```
 
-不需要启动 Blender，也不使用 `bpy`。
+也可以当 Rust 库用（`supportgen::generate`）。只在 macOS 上测试过。
 
-可选的加速：几个最耗时的循环另有 Rust 版本（`native/` 目录）。装了 [Rust](https://rustup.rs) 后运行
-`sh native/build.sh "$PY"`，会在 `supportgen.py` 旁边生成 `sgnative`，之后自动使用；结果和不用它时逐字节相同，
-只是更快（7 个小示例加 `--orient`：3.7 → 2.5 分钟）。
+移植前的 Python 版（`*.py`、`native/`）还留在仓库里，给把它当库导入的脚本用，不再继续开发。
 
 ## 用法
 
 ```sh
 # 模型已经摆好角度、抬好高度
-$PY supportgen.py model.stl -o supports.stl
+supportgen generate model.stl -o supports.stl
 
 # 把模型抬高 4 mm，同时输出给切片软件用的文件（模型 + 支撑合成一个封闭壳）和查看数据
-$PY supportgen.py model.stl --lift 4 -o supports.stl --solid print.stl --view out/model
+supportgen generate model.stl --lift 4 -o supports.stl --solid print.stl --view out/model
 
 # 改参数
-$PY supportgen.py model.stl --set self_angle=50 --set radius=2.5
+supportgen generate model.stl --set self_angle=50 --set radius=2.5
 ```
 
 `--solid` 把模型和支撑在 0.06 mm 的网格上重新生成成一个封闭壳，这是给切片软件的文件。
+它没有开放边、没有互相穿过的三角形，也没有相距不到 0.01 mm 的点，切片软件不需要修复。
 `--merged` 只是把模型和一根根支撑杆放进同一个文件，杆和杆、杆和模型互相穿插：ELEGOO SatelLite 导入时会提示修复
 （一个手办上报了 104 处交叉），修复后的文件里支撑被检测成孤岛，所以不要用它切片。
 导入切片软件后把 Z 设为 0、关掉自动抬升：文件已经带了抬高和底脚，再被抬高 3 mm 的话整个底脚会被报成一个孤岛。
 
 ### 从 glb 开始
 
-出模工具（Tripo 等）导出的 glb 一般不能直接用：大小不对、不一定是封闭的实心、也没有摆好角度。`prepare_model.py` 一步处理完：
+出模工具（Tripo 等）导出的 glb 一般不能直接用：大小不对、不一定是封闭的实心、也没有摆好角度。`supportgen prepare` 一步处理完：
 
 ```sh
 # 缩到 150 mm 高、转成实心、后仰 30°、抬高 4 mm
-$PY prepare_model.py figure.glb figure.stl --height 150 --lean 30 --lift 4
+supportgen prepare figure.glb figure.stl --height 150 --lean 30 --lift 4
 ```
 
-它会打印模型站立时的"上方向"，传给 `supportgen.py` 的 `--up`，查看网页里就能标出接触点落在朝下的面还是侧面。
+它会打印模型站立时的"上方向"，传给 `supportgen generate` 的 `--up`，查看网页里就能标出接触点落在朝下的面还是侧面。
 
 ### 试一下示例
 
 ```sh
-$PY examples/make_figure.py                        # 生成 examples/figure.stl（上面图里的人形，不需要下载）
-$PY supportgen.py examples/figure.stl -o examples/figure-supports.stl --view examples/figure --up 0,0.4226,0.9063
+supportgen example examples/figure.stl              # 生成 examples/figure.stl（上面图里的人形，不需要下载）
+supportgen generate examples/figure.stl -o examples/figure-supports.stl --view examples/figure --up 0,0.4226,0.9063
 python3 -m http.server 8000                        # 然后打开 http://127.0.0.1:8000/viewer.html?data=examples/figure
 ```
 
-`examples/make_gnome.py` 是另一个例子：从 Poly Haven 下载一个真实的模型（花园地精，CC0）并转成可打印的实心 STL。
+另一个例子是真实的模型：[Poly Haven](https://polyhaven.com/a/garden_gnome) 的花园地精（CC0）。
+
+```sh
+U=https://dl.polyhaven.org/file/ph-assets/Models/gltf/1k/garden_gnome
+curl -fLO $U/garden_gnome_1k.gltf -fLO $U/garden_gnome.bin
+supportgen prepare garden_gnome_1k.gltf gnome.stl --height 80 --lean 20 --lift 4
+```
 
 ### 查看网页
 
@@ -158,24 +160,27 @@ python3 -m http.server 8000                        # 然后打开 http://127.0.0
 在 SatelLite 里加好支撑，用「导出模型和支撑」导出一个 STL，然后：
 
 ```sh
-$PY compare_satellite.py export.stl --view out/compare      # 查看网页里两边并排显示
+supportgen compare export.stl --view out/compare      # 查看网页里两边并排显示
 ```
 
-### 其它脚本
+### 全部命令
 
-| 文件 | 用途 |
+`supportgen <命令> --help` 列出选项。
+
+| 命令 | 用途 |
 |---|---|
-| `prepare_model.py` | 把 glb / gltf / stl 缩放、转成实心、摆角度、抬高 |
-| `orient_search.py` | 找打印角度：球面上 1500 个朝上方向，先用近似指标打分（要撑的面积、其中看得见的部分、支撑高度、孤岛、最大层面积），再在最好的几个附近按 4° / 2° / 1° 细调，最后对前 3 名跑完整算法；需要给出站立时的 `--up` 和正面 `--front` |
-| `orient_sweep.py` | 对一组摆放角度（左右转 × 后仰）各跑一遍，列出接触点和体积 |
-| `run_models.py` | 对一批 STL 各输出一行汇总 |
-| `check_islands.py` | 独立检查任意「模型 + 支撑」STL：列出会悬空打印的部分 |
-| `test_supportgen.py` | 22 个答案已知的测试模型，每次改动后都跑一遍 |
-| `solids.py` | 用方块、圆柱、球拼出测试模型 |
+| `generate` | 给摆好角度的 STL 生成支撑 |
+| `prepare` | 把 glb / gltf / stl 缩放、转成实心、摆角度、抬高 |
+| `orient` | 找打印角度：球面上 1500 个朝上方向，先用近似指标打分（要撑的面积、其中看得见的部分、支撑高度、孤岛、最大层面积），再在最好的几个附近按 4° / 2° / 1° 细调，最后对前 3 名跑完整算法；需要给出站立时的 `--up` 和正面 `--front` |
+| `sweep` | 对一组摆放角度（左右转 × 后仰）各跑一遍，列出接触点和体积 |
+| `check` | 独立检查任意「模型 + 支撑」STL：列出会悬空打印的部分 |
+| `compare` | 和 ELEGOO SatelLite 导出的文件对比 |
+| `models` | 对一批 STL 各输出一行汇总 |
+| `example` | 生成上面图里的人形 |
 
 ## 作为 skill 使用
 
-把仓库克隆到 skills 目录，之后对 Claude 说"给这个模型加支撑"之类的话，它就会按 `SKILL.md` 调用这里的脚本：
+把仓库克隆到 skills 目录，之后对 Claude 说"给这个模型加支撑"之类的话，它就会按 `SKILL.md` 调用这个程序：
 
 ```sh
 git clone https://github.com/mmooyyii/resin-supports-skill ~/.claude/skills/resin-supports
@@ -183,7 +188,7 @@ git clone https://github.com/mmooyyii/resin-supports-skill ~/.claude/skills/resi
 
 ## 参数
 
-都在 `supportgen.py` 开头的 `class Params` 里。最重要的几个：
+都在 `src/params.rs` 里，用 `--set 名字=值` 修改。最重要的几个：
 
 | 名字 | 默认值 | 含义 |
 |---|---|---|
@@ -208,10 +213,10 @@ git clone https://github.com/mmooyyii/resin-supports-skill ~/.claude/skills/resi
 ## 测试
 
 ```sh
-$PY test_supportgen.py
+cargo test --release
 ```
 
-22 个用简单形状拼出来的模型：贴平台的方块不需要支撑；1 mm 的台阶不需要、6 mm 的需要；悬空的吊柱必须撑住；
+25 个测试，模型用简单形状拼成：贴平台的方块不需要支撑；1 mm 的台阶不需要、6 mm 的需要；悬空的吊柱必须撑住；
 封闭盒子里的支撑要落在盒底，不能从排液孔钻出去；等等。每个测试还统一检查：支撑不碰模型、没有接不上的点、
 每个孤岛都有点、满足离型力的要求。
 
@@ -220,15 +225,15 @@ $PY test_supportgen.py
 - 没有经过打印验证，参数只是参考了 PrusaSlicer 的默认值。
 - 接触点还不会主动挪到不显眼的面上（只有落在模型上的支撑会挑隐蔽的位置）。
 - "没加"的点是真实存在的无支撑悬空，需要自己看一遍。
-- 没有自动选摆放角度（`orient_sweep.py` 只是把候选列出来）。
+- 模型挪动 0.1 mm，结果就会有小变化（上面的人形：187 到 201 个接触点），因为是在网格上采样的；细长件上的警告可能因此出现或消失。
 - 只支持二进制 STL，一个文件一个零件。
 - 细枝从主干直接连到每个尖头，还没有合并成分叉的树。
 
 ## 致谢
 
 逐层分析孤岛和悬垂、以及离型力规则的思路来自 [PrusaSlicer](https://github.com/prusa3d/PrusaSlicer) 的 SLA
-支撑生成，没有使用它的代码。体素化使用 [OpenVDB](https://www.openvdb.org/)，查看网页使用 [three.js](https://threejs.org/)。
+支撑生成，没有使用它的代码。查看网页使用 [three.js](https://threejs.org/)。
 
 ## 协议
 
-[MIT](LICENSE)。示例里的花园地精模型来自 Poly Haven，协议是 CC0，不包含在本仓库里，由脚本下载。
+[MIT](LICENSE)。示例里的花园地精模型来自 Poly Haven，协议是 CC0，不包含在本仓库里。

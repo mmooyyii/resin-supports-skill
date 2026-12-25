@@ -5,7 +5,7 @@ description: Generate supports for resin (MSLA / SLA / DLP) 3D prints from an or
 
 # Resin supports
 
-`supportgen.py` in this folder takes a closed STL (millimetres, already in print orientation, build
+`supportgen generate` (a Rust program, source in this folder) takes a closed STL (millimetres, already in print orientation, build
 plate at z = 0) and writes the supports as a second STL plus statistics.
 
 **It is experimental.** One figure has been printed with it so far (2026-12, 114 mm, leaning back 30 deg):
@@ -16,16 +16,14 @@ user this, and never present the result as safe to print without their own check
 
 ## Before running
 
-1. **Python**: needs `numpy` and `pyopenvdb`. Use Blender's bundled Python; Blender is not started.
-   - macOS: `/Applications/Blender.app/Contents/Resources/<version>/python/bin/python3.*`
-   - Windows: `<Blender>\<version>\python\bin\python.exe`, Linux: `<blender>/<version>/python/bin/python3.*`
-   - Check with: `"$PY" -c "import numpy, openvdb"`.
+1. **The program**: check with `supportgen --version`. If it is missing, run `cargo install --path .` in this folder
+   (needs [Rust](https://rustup.rs); ask before installing Rust itself). `supportgen <command> --help` lists all options.
 2. **The model**: binary STL, one closed part, in millimetres, already rotated the way it will be
-   printed. The tool does not choose the orientation. If the model is not lifted above the plate,
+   printed. `generate` does not choose the orientation (`supportgen orient` searches one). If the model is not lifted above the plate,
    pass `--lift 3` to `--lift 5` (or `--lift 0` when it should stand directly on the plate).
    If the user only has a `.glb` / `.gltf` (from Tripo or another generator), or the model is not a
    closed solid, prepare it first - this scales, solidifies, leans back and lifts it:
-   `"$PY" prepare_model.py figure.glb figure.stl --height 150 --lean 30 --lift 4`
+   `supportgen prepare figure.glb figure.stl --height 150 --lean 30 --lift 4`
    Ask the user for the height and the lean angle; do not pick an orientation silently.
 3. Ask the user which way is "up" on the standing model if they want contacts labelled by where
    they sit (`--up x,y,z` in print coordinates); it only affects labels in the viewer.
@@ -33,7 +31,7 @@ user this, and never present the result as safe to print without their own check
 ## Run
 
 ```sh
-"$PY" supportgen.py model.stl -o supports.stl --solid model-print.stl --view out/model
+supportgen generate model.stl -o supports.stl --solid model-print.stl --view out/model
 ```
 
 - `-o` supports only; `--solid` model and supports as **one closed shell** (re-meshed at 0.06 mm): this is the
@@ -41,7 +39,7 @@ user this, and never present the result as safe to print without their own check
 - Do not give the slicer the `--merged` file: there the supports are separate sticks that cross each other,
   ELEGOO SatelLite offers to "repair" it (104 intersections on one figure) and the repaired file showed
   supports as islands.
-- Takes a few seconds to about half a minute for a 2-million-triangle figure.
+- Takes a few seconds; `--solid` on a big figure adds 5 to 20 seconds.
 
 ## Read the report and tell the user
 
@@ -65,7 +63,7 @@ Report these to the user in plain words, and always point out:
   support out again, or where a strut could only stand on a visible surface). The user must look at
   them (large magenta dots in the viewer) and decide.
 - **check of the result** > 0: parts that would still be printed in mid-air (listed with position
-  and size). This must be 0 before printing; `check_islands.py merged.stl` repeats the check on a file.
+  and size). This must be 0 before printing; `supportgen check print.stl` repeats the check on a file.
 - **load check** with layers over the limit: the lever could not be brought down there (usually no
   downward-facing surface to put a point on, e.g. a leg standing at an angle). Tell the user where, and
   that the limit 1.5 is not measured on their printer (ELEGOO SatelLite's own supports reach 0.8 to 11 in this check).
@@ -97,7 +95,7 @@ Contacts are coloured by the slope of the surface they touch (red = flattest).
 
 ## Changing the result
 
-Parameters are in `class Params` at the top of `supportgen.py`; override with `--set name=value`.
+Parameters are in `src/params.rs`; override with `--set name=value`.
 
 | the user wants | change |
 |---|---|
@@ -113,14 +111,17 @@ Parameters are in `class Params` at the top of `supportgen.py`; override with `-
 
 Do not tune parameters to hit a number the user did not ask for; fewer supports means more risk.
 
-## Other scripts
+## Other commands
 
-- `prepare_model.py src out.stl --height H --lean A --lift L` - see above; prints the `--up` vector.
-- `compare_satellite.py export.stl --view PREFIX` - compare with ELEGOO SatelLite: the user adds
+- `supportgen prepare src out.stl --height H --lean A --lift L` - see above; prints the `--up` vector.
+- `supportgen orient model.stl --up x,y,z --front x,y,z` - searches the print orientation and compares the best three
+  with the model standing straight up. Show the table to the user and let them choose.
+- `supportgen compare export.stl --view PREFIX` - compare with ELEGOO SatelLite: the user adds
   supports there and uses "export model and supports"; the viewer then shows both side by side.
-- `orient_sweep.py model.stl --up x,y,z` - contacts and volume for a grid of orientations.
-- `run_models.py name=path[:lift] ...` - one summary line per model.
-- `test_supportgen.py` - 22 synthetic models with known answers. Run it after any change to
-  `supportgen.py`; all must pass.
-- `examples/make_figure.py` - builds `examples/figure.stl`, a slender made-up figure, to try things on (no download).
-- `examples/make_gnome.py` - downloads a CC0 model and builds `examples/gnome.stl`.
+- `supportgen sweep model.stl --up x,y,z` - contacts and volume for a grid of orientations.
+- `supportgen models name=path[:lift] ...` - one summary line per model.
+- `supportgen check print.stl` - lists what would be printed in mid-air.
+- `supportgen example figure.stl` - a slender made-up figure to try things on.
+- `cargo test --release` - synthetic models with known answers. Run it after any change to `src/`; all must pass.
+
+The `*.py` files and `native/` are the old Python version, kept for scripts that import it. Do not use them for new work.

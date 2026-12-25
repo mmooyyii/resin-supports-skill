@@ -1,0 +1,23 @@
+[package]
+name = "supportgen"
+version = "0.2.0"
+edition = "2021"
+description = "Supports for resin (MSLA) prints: fewer contact points, a structure that is easy to cut away"
+license = "MIT"
+repository = "https://github.com/mmooyyii/resin-supports-skill"
+exclude = ["docs", "examples", "native", "*.py"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+rayon = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+# the tests voxelize whole models: without optimization they take minutes
+[profile.test]
+opt-level = 3
+[profile.dev]
+opt-level = 2

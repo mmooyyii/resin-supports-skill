@@ -219,6 +219,37 @@ fn recesses() {
     r.done("recess", String::new());
 }
 
+/// A round base, hollow from below, printed at 40 deg: its rim is a narrow overhang along a steep wall. Every spot of the
+/// rim and of the ceiling needs a point nearby (a print tore open where the rim had none for 30 mm).
+#[test]
+fn tilted_base() {
+    let (s, c) = 40f64.to_radians().sin_cos();
+    let world = move |q: V3| [q[0], c * q[1] - s * q[2], s * q[1] + c * q[2]];
+    let local = move |p: V3| [p[0], c * p[1] + s * p[2], -s * p[1] + c * p[2]];
+    let (body, hole) = (cyl_z([0.; 2], 54., 0., 12.), cyl_z([0.; 2], 51.5, -5., 9.8));
+    let m = solid([-56., -52., -37.], [56., 44., 46.]).add(Box::new(move |p| body(local(p)).max(-hole(local(p))))).mesh();
+    let low = m.bounds().0[2];
+    let run = |p: Params| {
+        let r = Run::with(m.clone(), 5.0, p);
+        let tips: Vec<V3> = r.r.touching().map(|c| c.pos).collect();
+        let far = |ring: f64, z: f64| (0..72).map(|i| {
+            let (y, x) = (i as f64 * 5.).to_radians().sin_cos();
+            let q = add(world([ring * x, ring * y, z]), [0., 0., 5. - low]);
+            tips.iter().map(|&t| dist(t, q)).fold(99.0, f64::min)
+        }).fold(0.0, f64::max);
+        let f = (far(52.75, 0.), far(30., 9.8));
+        (r, f.0, f.1)
+    };
+    let (r0, rim0, roof0) = run(Params { tip_reach: 1e3, ..Default::default() });
+    r0.done("tilted_base, no reach", format!("rim {rim0:.1}, ceiling {roof0:.1}"));
+    let (mut r, rim, roof) = run(Params::default());
+    let lim = r.p.tip_reach + 1.5;
+    expect!(r, rim0 > 1.5 * lim && roof0 > 1.5 * lim, "without the rule nothing is missing, the test shows nothing: rim {rim0:.1}, ceiling {roof0:.1}");
+    expect!(r, rim <= lim, "a spot on the rim is {rim:.1} mm from the nearest point");
+    expect!(r, roof <= lim, "a spot on the ceiling is {roof:.1} mm from the nearest point");
+    r.done("tilted_base", format!("rim {rim:.1}, ceiling {roof:.1}"));
+}
+
 /// A plate standing at 60 deg grows away from the points at its lower edge: the load check must see the lever, and with
 /// load_fix it must add points on the underside until no tip is overloaded. A flat plate has no lever.
 #[test]

@@ -68,6 +68,10 @@ params! {
     /// the load on a piece held by few tips and the thin structure, not the spacing.
     /// For a day they were 2.4 and 1.0, which put a third more points on the same figure)
     cantilever: f64 = 1.2,
+    /// mm: a face flatter than self_angle has a point within this distance, even where the wall next
+    /// to it is steep enough to need none. Without this rule the narrow rim of a tilted disc went
+    /// 30 mm without a point, and the print tore open there (the value itself is not measured)
+    tip_reach: f64 = 8.0,
     /// mm, diameter where the tip touches the model
     tip_d: f64 = 0.4,
     /// mm, the same for the point that holds an island: a whole piece of the model starts on

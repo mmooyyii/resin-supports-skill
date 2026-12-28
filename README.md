@@ -57,6 +57,9 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
    - On a slope, only the part of each layer's overhang beyond what a `self_angle` (55°) slope would
      give is counted; when it adds up to `radius` (2.8 mm) a point is placed. Flat surfaces get
      points every ~2.8 mm, steeper ones fewer, surfaces steeper than 55° none.
+   - A face flatter than 55° has a point within `tip_reach` (8 mm); a steep wall next to it does not count as
+     support (the slope is judged over the last 2 mm of height, so small ledges and dimples are left alone).
+     Without this rule the rim of a tilted hollow base went 30 mm without a point, and the print tore open.
    - Every layer needs one point per `area_per_point` (11.1 mm²) of its area at or below it, so the
      part is not pulled off its supports. Missing points are added at that height.
 2. **Structure** — every contact gets a thin tip (0.4 mm at the model; 0.6 mm for the point that
@@ -222,6 +225,7 @@ All in `src/params.rs`; change them with `--set name=value`. The ones that matte
 | `self_angle` | 55° | surfaces steeper than this (from horizontal) need no points of their own |
 | `cantilever` | 1.2 mm | how far one layer may stick out past the layer below |
 | `radius` | 2.8 mm | distance a contact point holds; spacing on flat surfaces |
+| `tip_reach` | 8 mm | farthest a face flatter than `self_angle` may be from its nearest contact |
 | `area_per_point` | 11.1 mm² | layer area one contact can hold against the peel force |
 | `tip_d` | 0.4 mm | contact diameter |
 | `island_tip_d` | 0.6 mm | contact diameter of the point that holds an island |

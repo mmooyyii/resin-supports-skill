@@ -100,7 +100,7 @@ Parameters are in `src/params.rs`; override with `--set name=value`.
 | the user wants | change |
 |---|---|
 | fewer points on slopes | lower `self_angle` (default 55; 45 is aggressive) |
-| more points / safer | raise `self_angle`, lower `radius` (2.8), `cantilever` (1.2), `load_limit` (1.5, parts on few tips) or `load_limit_many` (2.5, parts on many tips) |
+| more points / safer | raise `self_angle`, lower `tip_reach` (8: more points on large slanted faces), `radius` (2.8), `cantilever` (1.2), `load_limit` (1.5, parts on few tips) or `load_limit_many` (2.5, parts on many tips) |
 | stiffer structure | lower `branch_slender` (10: a branch is length / 10 thick at the trunk), raise `branch_d_max` (2), lower `brace_min_h` (15) |
 | smaller marks | lower `tip_d` (0.4) or `island_tip_d` (0.6) - weaker hold |
 | the less careful defaults used before the first print | `--set load_limit=3 --set load_limit_many=3 --set island_tip_d=0.4 --set branch_slender=99 --set brace_min_h=40` |

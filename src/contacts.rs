@@ -1,5 +1,9 @@
 //! Step 1: where the supports touch the model. The model is looked at layer by layer, from the plate up.
 use crate::{geom::*, layer::*, model::Model, params::Params};
+use std::collections::VecDeque;
+
+/// mm of height over which the slope of a face is judged for Params::tip_reach.
+const HANG: f64 = 2.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -102,12 +106,15 @@ pub fn find_contacts(model: &Model, p: &Params, avoid: &[V3]) -> (Vec<Contact>, 
     let mut sd_prev: Vec<f32> = vec![];
     let mut held_by_plate = false;
     let mut full = vec![false; nx * ny];
+    let back = (HANG / h).round() as usize;             // layers
+    let mut past: VecDeque<Vec<bool>> = VecDeque::new();        // the last `back` layers, oldest first
     vox.each_layer(|k, sd| {
         for (a, &b) in full.iter_mut().zip(sd) { *a = b < 0.0; }
         let below = std::mem::replace(&mut sd_prev, sd.to_vec());
         let Some(e) = extent(&full, nx, ny) else {
             l_prev.fill(false);
             u_prev.fill(BIG);
+            past.clear();
             return;
         };
         let zw = vox.z(k as f64);
@@ -155,6 +162,41 @@ pub fn find_contacts(model: &Model, p: &Params, avoid: &[V3]) -> (Vec<Contact>, 
                 break;
             }
         }
+        // u drops back to 0 on a steep wall, so a narrow overhang along such a wall (the rim of a tilted disc) never
+        // reaches its limit, however far the last point is. Here the real distance to the points counts
+        if !(held_by_plate || on_plate) || zw > p.tip_reach {
+            let kr = p.tip_reach / h;
+            // new voxels on a face flatter than self_angle, judged over the last HANG mm of height: one layer is too
+            // noisy, and a small ledge or dimple does not stick out that far
+            let mut hangs = vec![false; n];
+            if let Some(old) = past.front().filter(|_| past.len() == back) {
+                let q = d * back as f64 / h;
+                let m = q.ceil() as i64;
+                let disc: Vec<(i64, i64)> = (-m..=m).flat_map(|a| (-m..=m).map(move |b| (a, b))).filter(|&(a, b)| ((a * a + b * b) as f64) <= q * q).collect();
+                for c in 0..n {
+                    if !g.l[c] || seed[c] { continue; }
+                    let (i, j) = ((r.x0 + c / cy) as i64, (r.y0 + c % cy) as i64);
+                    hangs[c] = disc.iter().all(|&(a, b)| {
+                        let (x, y) = (i + a, j + b);
+                        x < 0 || y < 0 || x >= nx as i64 || y >= ny as i64 || !old[x as usize * ny + y as usize]
+                    });
+                }
+            }
+            for &(i, j, q, _) in g.pts.iter().rev().take_while(|q| ((k - q.2) as f64) < kr) {
+                let r2 = kr * kr - ((k - q) as f64).powi(2);
+                for (c, f) in hangs.iter_mut().enumerate() {
+                    *f = *f && ((r.x0 + c / cy) as f64 - i as f64).powi(2) + ((r.y0 + c % cy) as f64 - j as f64).powi(2) > r2;
+                }
+            }
+            while let Some(c) = hangs.iter().position(|&f| f) {
+                let mut blob = take_connected(&mut hangs.clone(), cx, cy, [c]);
+                let m = middle_cell(&mut blob, cy);
+                g.hold(m, Kind::Overhang);
+                for (c, f) in hangs.iter_mut().enumerate() {
+                    *f = *f && ((c / cy) as f64 - (m / cy) as f64).powi(2) + ((c % cy) as f64 - (m % cy) as f64).powi(2) > kr * kr;
+                }
+            }
+        }
         // peel force: every layer needs enough points at or below it; the missing ones go on the part of this layer
         // that sticks out past the layer below, as far as possible from existing points
         held_by_plate |= on_plate;
@@ -185,6 +227,8 @@ pub fn find_contacts(model: &Model, p: &Params, avoid: &[V3]) -> (Vec<Contact>, 
         u_prev.fill(BIG);
         for c in 0..n { u_prev[up(c)] = g.u.u[c]; }
         l_prev.copy_from_slice(&full);
+        if past.len() == back { past.pop_front(); }
+        past.push_back(full.clone());
         pts = g.pts;
     });
     let contacts = pts.iter().map(|&(i, j, k, kind)| {

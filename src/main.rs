@@ -340,8 +340,9 @@ fn run_sweep(a: Sweep) -> Res {
 fn run_check(a: Check) -> Res<bool> {
     let p = Params { island_min: a.min_volume, island_min_h: a.min_height, ..Default::default() };
     let (big, rest): (Vec<_>, Vec<_>) = find_islands(&load(&a.stl)?, a.voxel, p.plate_tol).into_iter().partition(|g| island_counts(g, &p));
-    println!("{} island(s); {} smaller or flat ones not listed (total {:.3} mm3, largest {:.3} mm3)", big.len(), rest.len(), rest.iter().map(|g| g.volume).sum::<f64>(), rest.iter().map(|g| g.volume).fold(0.0, f64::max));
+    println!("{} island(s); {} smaller or flat ones (total {:.3} mm3, largest {:.3} mm3)", big.len(), rest.len(), rest.iter().map(|g| g.volume).sum::<f64>(), rest.iter().map(|g| g.volume).fold(0.0, f64::max));
     for g in &big { println!("  at ({:.1}, {:.1}, {:.1}): {:.3} mm3, starts with {:.2} mm2, unsupported over {:.1} mm of height", g.pos[0], g.pos[1], g.pos[2], g.volume, g.area0, g.height); }
+    if !rest.is_empty() { for l in small_island_lines(&rest, a.voxel) { println!("  {l}"); } }
     Ok(!big.is_empty())
 }
 

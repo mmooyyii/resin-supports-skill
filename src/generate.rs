@@ -16,6 +16,8 @@ pub struct Result {
     pub closed: Vec<f64>,
     /// None until the check has run.
     pub islands_left: Option<Vec<Island>>,
+    /// Islands below island_min / island_min_h: reported, not supported.
+    pub islands_small: Vec<Island>,
     pub on_visible: Option<usize>,
     points: Vec<Contact>,
 }
@@ -97,7 +99,7 @@ fn generate_unchecked(model: &Model, p: &Params, avoid: &[V3], allowed: Allowed,
     }
     let added = [Why::Pull, Why::Reach, Why::Limb].map(|w| points.iter().filter(|c| c.why == Some(w)).count());
     let (cups, closed) = find_hollows(model, p);
-    let mut r = Result { n_islands: layers.n_islands, contacts, st, layers, load: Load::default(), added, force_deficit: 0, cups, closed, islands_left: None, on_visible: None, points };
+    let mut r = Result { n_islands: layers.n_islands, contacts, st, layers, load: Load::default(), added, force_deficit: 0, cups, closed, islands_left: None, islands_small: vec![], on_visible: None, points };
     r.judge(model, p);
     r
 }
@@ -118,7 +120,7 @@ impl Result {
         let mut changed = false;
         for attempt in 0..3 {
             let all = model.mesh.joined(&prims_to_mesh(&self.st.prims, p));
-            let left: Vec<Island> = find_islands(&all, p.check_voxel, p.plate_tol).into_iter().filter(|g| island_counts(g, p)).collect();
+            let (left, small): (Vec<Island>, Vec<Island>) = find_islands(&all, p.check_voxel, p.plate_tol).into_iter().partition(|g| island_counts(g, p));
             if !left.is_empty() && attempt < 2 {
                 log(&format!("  check: {} island(s) left in model + supports, adding supports", left.len()));
                 self.n_islands += left.len();
@@ -128,6 +130,7 @@ impl Result {
                 continue;
             }
             self.islands_left = Some(left);
+            self.islands_small = small;
             break;
         }
         if changed { self.judge(model, p); }

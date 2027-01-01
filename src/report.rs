@@ -1,5 +1,5 @@
 //! The result in words, as JSON and for viewer.html.
-use crate::{contacts::*, generate::Result, geom::*, mesh::*, params::Params, structure::*};
+use crate::{check::small_island_lines, contacts::*, generate::Result, geom::*, mesh::*, params::Params, structure::*};
 use serde_json::{json, Value};
 
 pub fn report(r: &Result, p: &Params) -> String {
@@ -35,6 +35,7 @@ pub fn report(r: &Result, p: &Params) -> String {
         Some(i) => {
             o.push(format!("check of the result {} island(s) left in model + supports", i.len()));
             for g in i { o.push(format!("                    at ({:.1}, {:.1}, {:.1}): {:.2} mm3, unsupported over {:.1} mm of height", g.pos[0], g.pos[1], g.pos[2], g.volume, g.height)); }
+            if !r.islands_small.is_empty() { o.extend(small_island_lines(&r.islands_small, p.check_voxel).into_iter().map(|l| format!("                    {l}"))); }
         }
     }
     for g in r.cups.iter().take(8) {
@@ -65,6 +66,7 @@ pub fn report_json(r: &Result) -> Value {
         "load": {"max": r.load.max, "limit": r.load.limit, "excess": r.load.excess, "layers_over": r.load.layers_over},
         "cups": r.cups.iter().map(|c| json!({"area": c.area, "at": c.at, "z0": c.z0, "z1": c.z1, "layers": c.layers})).collect::<Vec<_>>(), "closed": r.closed,
         "limbs": r.load.limbs.iter().map(|b| json!({"at": b.at, "ratio": rnd(b.ratio, 2), "area": rnd(b.area, 1)})).collect::<Vec<_>>(),
+        "islands_small": r.islands_small.iter().map(|g| json!({"pos": rnd3(g.pos, 2), "area0": rnd(g.area0, 3), "height": rnd(g.height, 2)})).collect::<Vec<_>>(),
         "islands_left": r.islands_left.iter().flatten().map(|g| json!({"pos": rnd3(g.pos, 2), "volume": rnd(g.volume, 3), "height": rnd(g.height, 2)})).collect::<Vec<_>>()})
 }
 

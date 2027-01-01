@@ -126,3 +126,14 @@ pub fn find_islands(mesh: &Mesh, h: f64, plate_tol: f64) -> Vec<Island> {
 
 /// Big enough to need a support? A flat patch that joins the layer above does not count.
 pub fn island_counts(g: &Island, p: &Params) -> bool { g.volume >= p.island_min && g.height >= p.island_min_h - 1e-9 }
+
+/// Lines about the islands that are too small or too flat to get a support. They join the rest after a layer or two, but
+/// a slicer lists them as well: say where they are instead of hiding them. Specks of a few voxels are only counted.
+pub fn small_island_lines(small: &[Island], voxel: f64) -> Vec<String> {
+    let mut seen: Vec<&Island> = small.iter().filter(|g| g.area0 >= 4.5 * voxel * voxel || g.volume >= 4.5 * voxel.powi(3)).collect();
+    seen.sort_by(|a, b| b.height.total_cmp(&a.height).then(b.volume.total_cmp(&a.volume)));
+    let mut o = vec![format!("{} small one(s) ignored: no support needed, a slicer may list them ({} of them specks below {:.2} mm2)", small.len(), small.len() - seen.len(), 5.0 * voxel * voxel)];
+    o.extend(seen.iter().take(12).map(|g| format!("at ({:.1}, {:.1}, {:.1}): starts with {:.2} mm2, joins after {:.1} mm", g.pos[0], g.pos[1], g.pos[2], g.area0, g.height)));
+    if seen.len() > 12 { o.push(format!("... and {} more", seen.len() - 12)); }
+    o
+}

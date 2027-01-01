@@ -467,3 +467,15 @@ fn orientation() {
     let back = tmat_vec(&c.rot, sub(c.mesh.v[7], [0., 0., c.up]));
     assert!(dist(back, m.mesh.v[7]) < 1e-9);
 }
+
+/// Islands below the limits are ignored, but the report says where they are.
+#[test]
+fn small_islands_are_listed() {
+    // a nub of 0.5 x 0.5 mm that hangs 0.2 mm below the underside of a slab standing on two legs
+    let m = solid([-8., -4., -1.], [8., 4., 7.]).add(cuboid([-6., -2., 4.], [6., 2., 6.])).add(cuboid([-6., -2., 0.], [-4., 2., 5.])).add(cuboid([4., -2., 0.], [6., 2., 5.])).add(cuboid([-0.25, -0.25, 3.8], [0.25, 0.25, 5.])).mesh();
+    let p = Params { island_min: 1e3, ..Default::default() };
+    let (big, small): (Vec<_>, Vec<_>) = find_islands(&m, p.check_voxel, p.plate_tol).into_iter().partition(|g| island_counts(g, &p));
+    assert!(big.is_empty() && !small.is_empty());
+    let l = small_island_lines(&small, p.check_voxel);
+    assert!(l[0].contains("ignored") && l.len() > 1, "{l:?}");
+}

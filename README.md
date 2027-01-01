@@ -101,7 +101,8 @@ Output: an STL with the supports, statistics, and optionally data for the 3D vie
    its lowest point sucks on the film; a cavity with no opening keeps liquid resin inside, and `--solid` fills it.
 5. **Check of the result** — model + supports are cut into 0.1 mm layers once more by a separate pass that
    shares nothing with step 1: whatever would still be printed in mid-air gets a support of its own, and the
-   report says how many islands are left (`supportgen check` runs the same check on any STL).
+   report says how many islands are left (`supportgen check` runs the same check on any STL). Islands below
+   0.1 mm3 or 0.3 mm of height get no support, but the report lists them: a slicer may show them too.
 
 ## A second comparison
 
